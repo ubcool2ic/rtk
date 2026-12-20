@@ -937,6 +937,7 @@ fn draw_compound_image(
 }
 
 /// Renders a styled widget background: drop shadow, rounded rect, linear gradient, border.
+#[allow(clippy::too_many_arguments)]
 fn render_styled_box(
     pixmap: &mut Pixmap,
     rect: Rect,
@@ -1129,11 +1130,21 @@ impl Tk {
         self.sim_resize(width, height);
         let mut pixmap = Pixmap::new(width, height).ok_or(RtkError::InvalidImageSize)?;
         self.paint_scene(&mut pixmap, None);
-        self.frame = Some(pixmap.clone());
-        self.dirty = false;
-        self.partial_dirty = false;
-        self.damage.clear();
-        self.coalesced = false;
+        // Only adopt the snapshot as the retained frame when it has the
+        // retained frame's size (or there is none yet); a differently sized
+        // snapshot leaves the retained frame and the pending redraws alone,
+        // so the next render_frame repaints at the window size.
+        let same_size = self
+            .frame
+            .as_ref()
+            .is_none_or(|f| f.width() == width && f.height() == height);
+        if same_size {
+            self.frame = Some(pixmap.clone());
+            self.dirty = false;
+            self.partial_dirty = false;
+            self.damage.clear();
+            self.coalesced = false;
+        }
         Ok(pixmap)
     }
 

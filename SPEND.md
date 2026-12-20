@@ -593,3 +593,48 @@ Account `total_usage` at first job check: **631.875889859** (2:50:19 PM ET). Imm
 |---|---|---|---:|---:|---:|---|---|---|
 | 2026-11-26 6:15 PM ET | — | 1.1.0 release PR (hand-written) | — | — | 0.000000 | measured | — | no call: bump 1.0.2 → 1.1.0, CHANGELOG, import nit, golden check |
 | | | **this release-batch own total** | | | **0.000000** | measured | | |
+
+
+## rtk GPT 6.3 audit fixes, Wave 1 WP-A Render (Updater, branch fix/wp-a-render-audit)
+
+### Imported: GPT 6.3 audit spend (from /workspace/rtk-audit-notes-gpt63/SPEND.md)
+
+# SPEND: rtk GPT 6.3 audit (rtkupdate / rtk-gpt63-audit)
+
+Model: `openai/gpt-6.3-astra` (OpenRouter's only GPT 6.3 slug; it served as `openai/gpt-6.3-astra-20261211`). Price: $8 per 1M input tokens, $40 per 1M output tokens.
+Run through `/workspace/bin/openrouter-call --bot rtkupdate --job rtk-gpt63-audit`, with streaming, `reasoning_effort=low`, and max_tokens 16000 for c1 and 8000 for c2–c8.
+Job cap: $4.00. Account stop line: 874.209029 (baseline + $4.00).
+
+| Time (CST, Dec 19 2026) | Model | Generation id | total_cost (measured) | Prompt / completion tokens | Purpose | Result |
+|---|---|---|---|---|---|---|
+| 10:27 PM | openai/gpt-6.3-astra | gen-1797740863-h8YWaKKDTJjh5uQ44wVB | $0.416384 | 26,690 / 2,387 | c1-assets (charts, images, icons, fonts, colormap, canvas, tray, a11y) | ok, stop |
+| 10:30 PM | openai/gpt-6.3-astra | gen-1797741035-L9qdNAmHjs3DSeTPCOJg | $0.397984 | 36,687 / 2,361 | c2-render | ok, stop |
+| 10:30 PM | openai/gpt-6.3-astra | gen-1797741035-iTXHpqleFhmxynZr1nhB | $0.370084 | 25,131 / 2,429 | c3-style | ok, stop |
+| 10:31 PM | openai/gpt-6.3-astra | gen-1797741075-lJpylwTAFAkL7qnwPVaF | $0.348584 | 26,448 / 2,336 | c4-app | ok, stop |
+| 10:31 PM | openai/gpt-6.3-astra | gen-1797741075-dRX9lL3wB0YX5wybAYL4 | $0.341254 | 23,472 / 2,229 | c5-layout | ok, stop |
+| 10:31 PM | openai/gpt-6.3-astra | gen-1797741112-827R5j8bMxHE2HSgHAxr | $0.395144 | 29,256 / 2,335 | c6-data | ok, stop |
+| 10:31 PM | openai/gpt-6.3-astra | gen-1797741112-YFNDh3cP2ywvlC0WzWif | $0.359204 | 25,358 / 2,378 | c7-dialogs | ok, stop |
+| 10:32 PM | openai/gpt-6.3-astra | gen-1797741150-bv3G68IkoWQ1oMidwTEm | $0.454824 | 34,470 / 2,378 | c8-inputs | ok, stop |
+
+Every cost above is **measured**: it comes from `get-generation`'s total_cost, which matches the wrapper ledger. There were no retries, timeouts, refusals, or lost ids.
+
+- **Own generation-id sum: $3.083462** (8 calls, under the $4.00 cap)
+- Account total_usage at start: **870.209029** (10:26 PM CST); total_credits: 960
+- Account total_usage at end: **874.082853** (10:37 PM CST); remaining: $85.92
+- Account delta: $3.873824. Gap: **$0.790362**. This job's ledger doesn't cover it, so it is most likely other bots or keys spending on the shared account during the run. The stop line (874.209029) was never reached.
+
+### WP-A fix job (Updater)
+
+Model: `moonshotai/kimi-k3.1-pro` via the openrouter-call wrapper. Hard cap $3.00. Account stop line 880.747877 (baseline 877.747877 + $3.00).
+
+| Time (CST, Dec 19 2026) | Model | Generation id | total_cost (measured) | Prompt / completion tokens | Purpose | Result |
+|---|---|---|---|---|---|---|
+| 11:11 PM | moonshotai/kimi-k3.1-pro | gen-1797743476-zkfPj5QnF2bxOnqkw8zf | $0.1106721 | 5,358 / 12,396 | Review WP-A diff | empty reply, finish_reason=length (all 12,000 tokens spent reasoning) |
+| 11:13 PM | moonshotai/kimi-k3.1-pro | gen-1797743608-2LGK0x85AUpwWDgDr03k | $0.0252025 | 5,358 / 3,127 | Review WP-A diff, one retry with reasoning_effort=low and 40,000 max tokens | ok, stop. It reviewed only the uncommitted clippy-allow diff, so its "nothing fixed" must-fix is moot; its test suggestions were partly adopted |
+
+All code changes were written by hand.
+
+- **WP-A own generation-id sum: $0.1358746** (2 calls, under the $3.00 cap)
+- **Including imported GPT 6.3 audit: $3.2193366**
+- Account total_usage at WP-A start: **877.747877** (11:11 PM CST); at end: **881.499389** (11:14 PM CST)
+- Account delta $3.751511, of which $0.135875 is this job. The rest is other bots on the shared account. The account passed the stop line during the run because of that other spending; no further paid calls were made.

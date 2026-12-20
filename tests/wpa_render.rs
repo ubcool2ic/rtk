@@ -44,6 +44,7 @@ fn px(p: &Pm, x: u32, y: u32) -> Rgb {
 }
 
 fn diff_count(a: &Pm, b: &Pm, tol: u8) -> usize {
+    assert_eq!((a.w, a.h), (b.w, b.h), "pixmap sizes differ");
     a.d.chunks_exact(4)
         .zip(b.d.chunks_exact(4))
         .filter(|(p, q)| (0..4).any(|i| p[i].abs_diff(q[i]) > tol))
@@ -383,6 +384,10 @@ fn b9_partial_repaint_keeps_neighbour_shadow() {
     // Damage a small rect inside the frame's shadow, outside the frame rect.
     tk.invalidate_rect(Rect::new(104.0, 84.0, 8.0, 8.0));
     let dmg = tk.render_frame(240, 160).unwrap();
+    assert!(
+        matches!(dmg, FrameDamage::Partial(_)),
+        "expected a partial repaint, got {dmg:?}"
+    );
     let cached = tk.frame().unwrap().pm();
     let fresh = tk.render_to_pixmap(240, 160).unwrap().pm();
     let diff = diff_count(&cached, &fresh, 4);
@@ -527,4 +532,28 @@ fn p3_canvas_display_list_cache_tracks_mutations() {
         diff_count(&added, &scrolled, 0) > 0,
         "scroll did not change the picture"
     );
+}
+
+/// B1: an offscreen snapshot at a different size must not replace the
+/// retained frame with a wrong-sized surface or drop pending redraws.
+#[test]
+fn b1_different_size_snapshot_keeps_retained_frame() {
+    let mut tk = Tk::new();
+    let root = tk.root();
+    let b = Button::new(&mut tk, root, "One").unwrap();
+    tk.pack(b, PackOpts::default());
+    tk.render_frame(200, 100).unwrap();
+    tk.config(b, Opt::Text("Changed caption".into()));
+    let _ = tk.render_to_pixmap(320, 240).unwrap();
+    let f = tk.frame().unwrap().pm();
+    assert_eq!((f.width(), f.height()), (200, 100));
+    assert!(
+        tk.needs_redraw(),
+        "pending redraw dropped by offscreen snapshot"
+    );
+    let dmg = tk.render_frame(200, 100).unwrap();
+    assert_ne!(dmg, FrameDamage::None);
+    let cached = tk.frame().unwrap().pm();
+    let fresh = tk.render_to_pixmap(200, 100).unwrap().pm();
+    assert_eq!(diff_count(&cached, &fresh, 0), 0);
 }
