@@ -12,7 +12,8 @@ impl Tk {
     /// When colourblind-safe mode is enabled the result has been passed through
     /// [`SemanticTokens::colorblind_safe`].
     pub fn semantic_tokens(&self) -> SemanticTokens {
-        self.style_engine.semantic_tokens(self.theme, self.colorblind_safe)
+        self.style_engine
+            .semantic_tokens(self.theme, self.colorblind_safe)
     }
 
     /// Looks up the colour for a semantic [`ColorRole`] in the active theme.

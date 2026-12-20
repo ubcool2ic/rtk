@@ -34,9 +34,10 @@ pub(crate) fn kind_class_name(kind: Kind) -> &'static str {
     }
 }
 
-
 fn pixmap_from_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
-    let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4));
     if w == 0 || h == 0 || expected != Some(rgba.len()) {
         return None;
     }
@@ -173,9 +174,15 @@ impl Tk {
     /// Failed reloads keep the old rules and old mtime, so the next poll retries.
     pub fn poll_stylesheet(&mut self) -> bool {
         let (path, mtime) = {
-            let Some((path, last_mtime)) = self.watched_stylesheet.as_ref() else { return false };
-            let Ok(meta) = fs::metadata(path) else { return false };
-            let Ok(mtime) = meta.modified() else { return false };
+            let Some((path, last_mtime)) = self.watched_stylesheet.as_ref() else {
+                return false;
+            };
+            let Ok(meta) = fs::metadata(path) else {
+                return false;
+            };
+            let Ok(mtime) = meta.modified() else {
+                return false;
+            };
             if mtime == *last_mtime {
                 return false;
             }
@@ -245,7 +252,9 @@ impl Tk {
 
     /// Current ttk-style state flags (hover/pressed/focused/checked/...) of a widget.
     pub fn widget_state(&self, id: WidgetId) -> State {
-        let Some(node) = self.node(id) else { return State::empty() };
+        let Some(node) = self.node(id) else {
+            return State::empty();
+        };
         let mut s = State::empty();
         if node.disabled {
             s |= State::DISABLED;
@@ -293,70 +302,84 @@ impl Tk {
     }
 
     /// Returns the text inherited by `id`'s children, including `id`'s own
-    /// named style and override. Memo entries are per node, so a valid direct
-    /// parent hit avoids walking or cloning the rest of the ancestor chain.
+    /// named style and override. The parent's stamp is refreshed first so cache
+    /// hits remain valid when any ancestor changes.
     fn inherited_text(&self, id: WidgetId) -> crate::style::InheritedText {
-        let Some(node) = self.node(id) else { return crate::style::InheritedText::default() };
+        let Some(node) = self.node(id) else {
+            return crate::style::InheritedText::default();
+        };
+
+        let (mut value, parent_stamp) = if let Some(parent) = node.parent {
+            let value = self.inherited_text(parent);
+            let stamp = self
+                .style_engine
+                .inheritance_stamp(parent.index, parent.gen);
+            (value, stamp)
+        } else {
+            (crate::style::InheritedText::default(), None)
+        };
+
+        // The parent was validated first, so its stamp is transitively valid:
+        // recomputing an ancestor forces every descendant on this path to miss
+        // until it has recorded the new direct-parent stamp.
         if let Some(cached) = self.style_engine.cached_inheritance(
             id.index,
             id.gen,
             node.parent.map(|p| (p.index, p.gen)),
             node.named_style.as_deref(),
             node.style_override.as_ref(),
+            parent_stamp,
         ) {
             return cached;
         }
 
-        // On a miss, walk only to the nearest valid ancestor, then fill values
-        // top-down. Filling rather than overwriting preserves the original
-        // nearest-ancestor-wins walk; on one node, its override beats its style.
-        let mut pending = Vec::new();
-        let mut cursor = Some(id);
-        let mut value = crate::style::InheritedText::default();
-        while let Some(current) = cursor {
-            let Some(node) = self.node(current) else { break };
-            if let Some(cached) = self.style_engine.cached_inheritance(
-                current.index,
-                current.gen,
-                node.parent.map(|p| (p.index, p.gen)),
-                node.named_style.as_deref(),
-                node.style_override.as_ref(),
-            ) {
-                value = cached;
-                break;
-            }
-            pending.push(current);
-            cursor = node.parent;
-        }
-        for current in pending.into_iter().rev() {
-            let Some(node) = self.node(current) else { continue };
-            let mut inherited = value;
-            if let Some(named) = &node.named_style {
-                if let Some(spec) = self.style_engine.lookup(named) {
-                    if inherited.fg.is_none() { inherited.fg = spec.fg; }
-                    if inherited.font_family.is_none() { inherited.font_family = spec.font_family.clone(); }
-                    if inherited.font_size.is_none() { inherited.font_size = spec.font_size; }
-                    if inherited.font_weight.is_none() { inherited.font_weight = spec.font_weight; }
-                    if inherited.italic.is_none() { inherited.italic = spec.italic; }
+        // Closer ancestors overwrite farther ones through `value`. On one node
+        // the named style is applied first, so its local override wins.
+        if let Some(named) = &node.named_style {
+            if let Some(spec) = self.style_engine.lookup(named) {
+                if spec.fg.is_some() {
+                    value.fg = spec.fg;
+                }
+                if spec.font_family.is_some() {
+                    value.font_family = spec.font_family.clone();
+                }
+                if spec.font_size.is_some() {
+                    value.font_size = spec.font_size;
+                }
+                if spec.font_weight.is_some() {
+                    value.font_weight = spec.font_weight;
+                }
+                if spec.italic.is_some() {
+                    value.italic = spec.italic;
                 }
             }
-            if let Some(ovr) = &node.style_override {
-                if inherited.fg.is_none() { inherited.fg = ovr.fg; }
-                if inherited.font_family.is_none() { inherited.font_family = ovr.font_family.clone(); }
-                if inherited.font_size.is_none() { inherited.font_size = ovr.font_size; }
-                if inherited.font_weight.is_none() { inherited.font_weight = ovr.font_weight; }
-                if inherited.italic.is_none() { inherited.italic = ovr.italic; }
-            }
-            self.style_engine.cache_inheritance(
-                current.index,
-                current.gen,
-                node.parent.map(|p| (p.index, p.gen)),
-                node.named_style.as_deref(),
-                node.style_override.as_ref(),
-                inherited.clone(),
-            );
-            value = inherited;
         }
+        if let Some(ovr) = &node.style_override {
+            if ovr.fg.is_some() {
+                value.fg = ovr.fg;
+            }
+            if ovr.font_family.is_some() {
+                value.font_family = ovr.font_family.clone();
+            }
+            if ovr.font_size.is_some() {
+                value.font_size = ovr.font_size;
+            }
+            if ovr.font_weight.is_some() {
+                value.font_weight = ovr.font_weight;
+            }
+            if ovr.italic.is_some() {
+                value.italic = ovr.italic;
+            }
+        }
+        self.style_engine.cache_inheritance(
+            id.index,
+            id.gen,
+            node.parent.map(|p| (p.index, p.gen)),
+            node.named_style.as_deref(),
+            node.style_override.as_ref(),
+            parent_stamp,
+            value.clone(),
+        );
         value
     }
 
@@ -379,11 +402,21 @@ impl Tk {
             .parent
             .map(|parent| self.inherited_text(parent))
             .unwrap_or_default();
-        if let Some(c) = inherited.fg { res.fg = c; }
-        if let Some(ff) = inherited.font_family { res.font_family = ff; }
-        if let Some(fs) = inherited.font_size { res.font_size = fs; }
-        if let Some(fw) = inherited.font_weight { res.font_weight = fw; }
-        if let Some(it) = inherited.italic { res.italic = it; }
+        if let Some(c) = inherited.fg {
+            res.fg = c;
+        }
+        if let Some(ff) = inherited.font_family {
+            res.font_family = ff;
+        }
+        if let Some(fs) = inherited.font_size {
+            res.font_size = fs;
+        }
+        if let Some(fw) = inherited.font_weight {
+            res.font_weight = fw;
+        }
+        if let Some(it) = inherited.italic {
+            res.italic = it;
+        }
 
         // 3. Named style if specified on node
         if let Some(named) = &node.named_style {
@@ -417,8 +450,12 @@ impl Tk {
             }
         };
         for check_state in [
-            State::HOVER, State::FOCUSED, State::PRESSED,
-            State::CHECKED, State::SELECTED, State::DISABLED,
+            State::HOVER,
+            State::FOCUSED,
+            State::PRESSED,
+            State::CHECKED,
+            State::SELECTED,
+            State::DISABLED,
         ] {
             if state.contains(check_state) {
                 merge_state(&mut res, check_state);
@@ -453,7 +490,8 @@ impl Tk {
         if self.hovered.is_some() {
             self.hover_timer_ms = self.hover_timer_ms.saturating_add(ms);
             if self.hover_timer_ms >= 500 && !self.tooltip_visible {
-                let has_tip = self.hovered
+                let has_tip = self
+                    .hovered
                     .and_then(|id| self.node(id))
                     .and_then(|n| n.tooltip.as_ref())
                     .is_some();
@@ -470,7 +508,10 @@ impl Tk {
         let mut anim_ids: Vec<(WidgetId, Kind)> = Vec::new();
         for (index, slot) in self.nodes.iter_mut().enumerate() {
             if let Some(node) = &mut slot.node {
-                let wid = WidgetId { index: index as u32, gen: slot.gen };
+                let wid = WidgetId {
+                    index: index as u32,
+                    gen: slot.gen,
+                };
                 let mut invalidate = false;
                 if let Some(trans) = &mut node.transition {
                     let done = trans.advance(ms);
@@ -487,7 +528,10 @@ impl Tk {
                     transitioning.push(wid);
                 }
                 if node.visible
-                    && matches!(node.kind, Kind::ProgressRing | Kind::Switch | Kind::ProgressBar)
+                    && matches!(
+                        node.kind,
+                        Kind::ProgressRing | Kind::Switch | Kind::ProgressBar
+                    )
                 {
                     anim_ids.push((wid, node.kind));
                 }
@@ -501,16 +545,21 @@ impl Tk {
             self.invalidate_widget(id);
         }
 
-
         // Milestone 0.10 input-widget animations (ring spinner, switch knob,
         // smooth progress easing). Collected first so we can call &mut self
         // helpers without holding a borrow of `self.nodes`.
 
         for (id, kind) in anim_ids {
             match kind {
-                Kind::ProgressRing => { self.ring_advance(id, ms); }
-                Kind::Switch => { self.switch_advance(id, ms); }
-                Kind::ProgressBar => { self.progress_advance(id, ms); }
+                Kind::ProgressRing => {
+                    self.ring_advance(id, ms);
+                }
+                Kind::Switch => {
+                    self.switch_advance(id, ms);
+                }
+                Kind::ProgressBar => {
+                    self.progress_advance(id, ms);
+                }
                 _ => {}
             }
         }
@@ -519,9 +568,11 @@ impl Tk {
     /// True while any style transition, indeterminate progress bar, ring
     /// spinner, switch knob, smooth progress easing or toast needs frames.
     pub fn is_animating(&self) -> bool {
-        let base = self.toasts.is_animating() || self.nodes.iter().filter_map(|s| s.node.as_ref()).any(|n| {
-            n.transition.is_some() || (n.kind == Kind::ProgressBar && n.progress_indeterminate && n.visible)
-        });
+        let base = self.toasts.is_animating()
+            || self.nodes.iter().filter_map(|s| s.node.as_ref()).any(|n| {
+                n.transition.is_some()
+                    || (n.kind == Kind::ProgressBar && n.progress_indeterminate && n.visible)
+            });
         if base {
             return true;
         }
@@ -530,7 +581,10 @@ impl Tk {
             if !node.visible {
                 continue;
             }
-            let id = WidgetId { index: index as u32, gen: slot.gen };
+            let id = WidgetId {
+                index: index as u32,
+                gen: slot.gen,
+            };
             match node.kind {
                 Kind::ProgressRing if self.ring_is_animating(id) => return true,
                 Kind::Switch if self.switch_is_animating(id) => return true,
@@ -541,7 +595,6 @@ impl Tk {
         false
     }
 
-
     /// Starts a style transition when a widget's state changes, animating from the currently displayed colors.
     /// No transition is created when all displayed animated colours already
     /// equal the new target; any stale in-flight transition is dropped instead.
@@ -550,23 +603,45 @@ impl Tk {
         if old_state == new_state {
             return;
         }
-        let Some(resolved) = self.resolved_style_in(id, new_state) else { return };
+        let Some(resolved) = self.resolved_style_in(id, new_state) else {
+            return;
+        };
         if resolved.transition_ms > 0 {
             // Only resolve the old state's cascade when a transition actually starts.
-            let Some(previous) = self.resolved_style_in(id, old_state) else { return };
+            let Some(previous) = self.resolved_style_in(id, old_state) else {
+                return;
+            };
             if let Some(node) = self.node_mut(id) {
                 // Start from what is on screen: an in-flight transition, else the old state's style.
-                let from_bg = node.transition.as_ref().map(|t| t.current_bg()).unwrap_or(previous.bg);
-                let from_fg = node.transition.as_ref().map(|t| t.current_fg()).unwrap_or(previous.fg);
-                let from_border = node.transition.as_ref().map(|t| t.current_border()).unwrap_or(previous.border_color);
-                if from_bg == resolved.bg && from_fg == resolved.fg && from_border == resolved.border_color {
+                let from_bg = node
+                    .transition
+                    .as_ref()
+                    .map(|t| t.current_bg())
+                    .unwrap_or(previous.bg);
+                let from_fg = node
+                    .transition
+                    .as_ref()
+                    .map(|t| t.current_fg())
+                    .unwrap_or(previous.fg);
+                let from_border = node
+                    .transition
+                    .as_ref()
+                    .map(|t| t.current_border())
+                    .unwrap_or(previous.border_color);
+                if from_bg == resolved.bg
+                    && from_fg == resolved.fg
+                    && from_border == resolved.border_color
+                {
                     node.transition = None;
                     return;
                 }
                 node.transition = Some(TransitionState::new(
-                    from_bg, resolved.bg,
-                    from_fg, resolved.fg,
-                    from_border, resolved.border_color,
+                    from_bg,
+                    resolved.bg,
+                    from_fg,
+                    resolved.fg,
+                    from_border,
+                    resolved.border_color,
                     resolved.transition_ms,
                 ));
             }
@@ -575,5 +650,4 @@ impl Tk {
             node.transition = None;
         }
     }
-
 }

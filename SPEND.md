@@ -608,3 +608,15 @@ Model: `moonshotai/kimi-k3.1-pro` only. Hard cap $3.00. Times are America/Chicag
 - **Own generation-id sum: $1.03812897** of the $3.00 cap.
 - Account `total_usage` at start (10:54 PM CST): **875.466572976** (total_credits 960). Account stop line: **878.466572976**.
 - Account `total_usage` at end (11:13 PM CST): **881.474186046**. Delta since start: 6.007613070, of which $1.03812897 is this job; the rest is other bots' spend on the shared account, which crossed the stop line.
+
+### WP-B resumed after Chief of Staff approved rebasing the account stop line (2026-12-19)
+
+Stop line rebased to live `total_usage` 881.499388546 (11:16 PM CST) + remaining own budget $1.96187103 = **883.461259576**. Model `moonshotai/kimi-k3.1-pro`, reasoning_effort=low, both calls.
+
+| Time (CST) | Model | Generation id | total_cost (USD) | kind | Purpose | Result |
+|---|---|---|---:|---|---|---|
+| 2026-12-19 11:16 PM | moonshotai/kimi-k3.1-pro | gen-1797743818-SNslzOGk9rR5o2KdT9xH | 0.06628625 | measured | s5-fix: recursion, private_interfaces, P6 precedence | recursion fixed, tests run; pub(crate) still warned; P6 override-vs-named order and cache invalidation still wrong (2 P6 tests failed) |
+| 2026-12-19 11:19 PM | moonshotai/kimi-k3.1-pro | gen-1797743996-QWDMKHgdKzNuclwVfUjy | 0.154425924 | measured | s6-p6: P6 same-node precedence, cache invalidation via parent stamps, private methods | all 15 WP-B tests pass; clippy clean |
+
+- **Own generation-id sum, whole WP-B job: $1.258841144** of the $3.00 cap (5 billed calls; the refused s4 call was not billed).
+- Account `total_usage` at job start (10:54 PM CST): **875.466572976**. At resume (11:16 PM CST): **881.499388546**. At end (11:26 PM CST): **883.08212872**. Growth beyond this job's own sum is other bots' spend on the shared account. Rebased stop line 883.461259576 was not reached.

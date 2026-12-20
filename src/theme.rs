@@ -291,16 +291,32 @@ impl SemanticTokens {
         let text_disabled = Color::rgba(disabled_mix.r, disabled_mix.g, disabled_mix.b, 255);
 
         let (success, warning, info) = if high_contrast {
-            (Color::rgb(0, 255, 0), Color::rgb(255, 255, 0), Color::rgb(0, 255, 255))
+            (
+                Color::rgb(0, 255, 0),
+                Color::rgb(255, 255, 0),
+                Color::rgb(0, 255, 255),
+            )
         } else if is_dark {
-            (Color::rgb(74, 222, 128), Color::rgb(251, 191, 36), Color::rgb(56, 189, 248))
+            (
+                Color::rgb(74, 222, 128),
+                Color::rgb(251, 191, 36),
+                Color::rgb(56, 189, 248),
+            )
         } else {
-            (Color::rgb(21, 128, 61), Color::rgb(180, 83, 9), Color::rgb(3, 105, 161))
+            (
+                Color::rgb(21, 128, 61),
+                Color::rgb(180, 83, 9),
+                Color::rgb(3, 105, 161),
+            )
         };
         let (on_success, on_warning, on_info) = if high_contrast {
             (Color::BLACK, Color::BLACK, Color::BLACK)
         } else if is_dark {
-            (Color::rgb(15, 15, 15), Color::rgb(15, 15, 15), Color::rgb(15, 15, 15))
+            (
+                Color::rgb(15, 15, 15),
+                Color::rgb(15, 15, 15),
+                Color::rgb(15, 15, 15),
+            )
         } else {
             (Color::WHITE, Color::WHITE, Color::WHITE)
         };
