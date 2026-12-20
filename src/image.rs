@@ -66,6 +66,13 @@ impl ImageData {
 /// returning straight-alpha RGBA of length `w * h * 4`.
 #[cfg(feature = "svg")]
 fn render_svg(tree: &resvg::usvg::Tree, w: u32, h: u32) -> Option<Vec<u8>> {
+    render_svg_fit(tree, w, h, false)
+}
+
+/// Like [`render_svg`], but when `stretch` is true the SVG is scaled
+/// non-uniformly so it fills `w`×`h` exactly (for `ImageFit::Fill`).
+#[cfg(feature = "svg")]
+fn render_svg_fit(tree: &resvg::usvg::Tree, w: u32, h: u32, stretch: bool) -> Option<Vec<u8>> {
     if w == 0 || h == 0 {
         return None;
     }
@@ -75,12 +82,17 @@ fn render_svg(tree: &resvg::usvg::Tree, w: u32, h: u32) -> Option<Vec<u8>> {
         return None;
     }
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
-    let scale = (w as f32 / sw).min(h as f32 / sh);
-    let draw_w = sw * scale;
-    let draw_h = sh * scale;
-    let tx = (w as f32 - draw_w) / 2.0;
-    let ty = (h as f32 - draw_h) / 2.0;
-    let transform = tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty);
+    let transform = if stretch {
+        // B23: Fill stretches each axis independently, like RGBA Fill.
+        tiny_skia::Transform::from_row(w as f32 / sw, 0.0, 0.0, h as f32 / sh, 0.0, 0.0)
+    } else {
+        let scale = (w as f32 / sw).min(h as f32 / sh);
+        let draw_w = sw * scale;
+        let draw_h = sh * scale;
+        let tx = (w as f32 - draw_w) / 2.0;
+        let ty = (h as f32 - draw_h) / 2.0;
+        tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty)
+    };
     resvg::render(tree, transform, &mut pixmap.as_mut());
     // tiny-skia stores premultiplied RGBA; convert to straight alpha.
     let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
@@ -98,9 +110,15 @@ const SVG_CACHE_MAX_ENTRIES: usize = 8;
 #[cfg(feature = "svg")]
 const SVG_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// One cached SVG raster: (tree identity, width, height, straight RGBA).
+/// One cached SVG raster: (tree identity, width, height, stretched, straight RGBA).
 #[cfg(feature = "svg")]
-type SvgCacheEntry = (std::sync::Weak<resvg::usvg::Tree>, u32, u32, Arc<[u8]>);
+type SvgCacheEntry = (
+    std::sync::Weak<resvg::usvg::Tree>,
+    u32,
+    u32,
+    bool,
+    Arc<[u8]>,
+);
 
 #[cfg(feature = "svg")]
 thread_local! {
@@ -117,32 +135,41 @@ fn render_svg_cached(
     tree: &std::sync::Arc<resvg::usvg::Tree>,
     w: u32,
     h: u32,
+    stretch: bool,
 ) -> Option<Arc<[u8]>> {
     let key = std::sync::Arc::as_ptr(tree);
     let hit = SVG_CACHE.with(|c| {
         c.borrow()
             .iter()
-            .find(|e| e.1 == w && e.2 == h && std::sync::Weak::as_ptr(&e.0) == key)
-            .map(|e| Arc::clone(&e.3))
+            .find(|e| {
+                e.1 == w && e.2 == h && e.3 == stretch && std::sync::Weak::as_ptr(&e.0) == key
+            })
+            .map(|e| Arc::clone(&e.4))
     });
     if hit.is_some() {
         return hit;
     }
-    let rgba = render_svg(tree, w, h)?;
+    let rgba = render_svg_fit(tree, w, h, stretch)?;
     let rgba: Arc<[u8]> = Arc::from(rgba);
     if rgba.len() <= SVG_CACHE_MAX_BYTES {
         SVG_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             // Drop entries whose tree is gone.
             c.retain(|e| e.0.strong_count() > 0);
-            let mut total: usize = c.iter().map(|e| e.3.len()).sum();
+            let mut total: usize = c.iter().map(|e| e.4.len()).sum();
             while !c.is_empty()
                 && (c.len() >= SVG_CACHE_MAX_ENTRIES || total + rgba.len() > SVG_CACHE_MAX_BYTES)
             {
                 let old = c.remove(0);
-                total -= old.3.len();
+                total -= old.4.len();
             }
-            c.push((std::sync::Arc::downgrade(tree), w, h, Arc::clone(&rgba)));
+            c.push((
+                std::sync::Arc::downgrade(tree),
+                w,
+                h,
+                stretch,
+                Arc::clone(&rgba),
+            ));
         });
     }
     Some(rgba)
@@ -239,7 +266,8 @@ pub(crate) fn paint_spec(data: &ImageData, w: f32, h: f32, scale: f32) -> Option
                 Some(n) if rgba.len() >= n => {}
                 _ => return None,
             }
-            let smooth = !is_integer_upscale(dw, dh, *sw, *sh);
+            // B24: the filter choice depends on the device-pixel size.
+            let smooth = !is_integer_upscale(dw * scale, dh * scale, *sw, *sh);
             Some(ImagePaint {
                 x: dx,
                 y: dy,
@@ -255,7 +283,7 @@ pub(crate) fn paint_spec(data: &ImageData, w: f32, h: f32, scale: f32) -> Option
         ImageSource::Svg(tree) => {
             let rw = ((dw * scale).round() as u32).max(1);
             let rh = ((dh * scale).round() as u32).max(1);
-            let rgba = render_svg_cached(tree, rw, rh)?;
+            let rgba = render_svg_cached(tree, rw, rh, data.fit == ImageFit::Fill)?;
             Some(ImagePaint {
                 x: dx,
                 y: dy,

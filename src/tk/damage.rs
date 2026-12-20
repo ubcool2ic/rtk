@@ -5,7 +5,8 @@
 //! then either performs a full render (returning [`FrameDamage::Full`]) or
 //! repaints only the damaged regions into a scratch pixmap and copies them into
 //! the cached frame (returning [`FrameDamage::Partial`]). Full renders always go
-//! through [`Tk::render_to_pixmap`], so its output is unchanged.
+//! through [`Tk::render_to_pixmap`], so its output is unchanged, and that full
+//! render also refreshes the retained frame and clears the redraw flags.
 
 #[allow(unused_imports)]
 use super::*;
@@ -189,6 +190,7 @@ impl Tk {
         if needs_full {
             let pixmap = self.render_to_pixmap(width, height)?;
             self.frame = Some(pixmap);
+            self.dirty = false;
             self.damage.clear();
             self.partial_dirty = false;
             self.coalesced = false;
@@ -215,6 +217,7 @@ impl Tk {
             // Scratch allocation failed; fall back to a full render.
             let pixmap = self.render_to_pixmap(width, height)?;
             self.frame = Some(pixmap);
+            self.dirty = false;
             self.damage.clear();
             self.partial_dirty = false;
             self.coalesced = false;

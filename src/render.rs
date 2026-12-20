@@ -28,6 +28,8 @@ type TextKey = (String, u32, Option<String>, u16, bool);
 
 /// Upper bound on cached shaped strings; the cache is cleared when exceeded.
 const TEXT_CACHE_LIMIT: usize = 2048;
+/// Upper bound on cached font-face snap results (keyed by family name).
+const SNAP_CACHE_LIMIT: usize = 1024;
 /// Upper bound on cached text measurements.
 const MEASURE_CACHE_LIMIT: usize = 65_536;
 
@@ -151,7 +153,7 @@ struct PremulCache {
 
 thread_local! {
     static PREMUL_CACHE: RefCell<PremulCache> = const { RefCell::new(PremulCache { entries: Vec::new() }) };
-    static SUB_PIXMAP: RefCell<Option<Pixmap>> = const { RefCell::new(None) };
+    static SUB_PIXMAP: RefCell<Vec<Pixmap>> = const { RefCell::new(Vec::new()) };
     static CLIP_MASKS: RefCell<ClipMaskScratch> = const { RefCell::new(ClipMaskScratch::new()) };
 }
 
@@ -170,7 +172,14 @@ fn cached_premul(src: &[u8], key: PremulKey) -> Arc<[u8]> {
             #[cfg(not(test))]
             let src_ok = true;
             if src_ok {
-                return Arc::clone(&cache.entries[pos].premul);
+                // P2: LRU. Move the hit to the back so recurring images are
+                // not evicted by the FIFO order when the working set exceeds
+                // the limit slightly.
+                if pos + 1 != cache.entries.len() {
+                    let entry = cache.entries.remove(pos);
+                    cache.entries.push(entry);
+                }
+                return Arc::clone(&cache.entries[cache.entries.len() - 1].premul);
             }
             cache.entries.remove(pos);
         }
@@ -255,17 +264,30 @@ pub(crate) fn purge_premul_slot(tk: u64, index: u32, gen: u32, item: u32) {
     });
 }
 
+/// Number of scratch pixmaps of different sizes kept for reuse.
+const SUB_PIXMAP_POOL: usize = 4;
+
 /// Runs `f` with a reusable widget-sized scratch pixmap of exactly `w`×`h`.
+///
+/// P5: a small pool keeps recently used sizes, so frames that alternate
+/// between differently sized canvases, charts or images reuse a buffer
+/// instead of reallocating. (A single larger buffer cannot stand in for a
+/// smaller one because tiny-skia pixmaps are tightly packed by row.)
 fn with_sub_pixmap<R>(w: u32, h: u32, f: impl FnOnce(&mut Pixmap) -> R) -> Option<R> {
     SUB_PIXMAP.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let reuse = slot
-            .as_ref()
-            .is_some_and(|p| p.width() == w && p.height() == h);
-        if !reuse {
-            *slot = Pixmap::new(w, h);
+        let mut pool = slot.borrow_mut();
+        let mut pixmap = match pool.iter().position(|p| p.width() == w && p.height() == h) {
+            Some(i) => pool.swap_remove(i),
+            None => Pixmap::new(w, h)?,
+        };
+        drop(pool);
+        let result = f(&mut pixmap);
+        let mut pool = slot.borrow_mut();
+        if pool.len() >= SUB_PIXMAP_POOL {
+            pool.remove(0);
         }
-        Some(f(slot.as_mut()?))
+        pool.push(pixmap);
+        Some(result)
     })
 }
 
@@ -295,8 +317,44 @@ fn visible_text_lines(text: &str, start_row: usize, vis_rows: usize) -> Vec<(usi
     out
 }
 
+/// P3: snapshot of one canvas slot, used to detect whether the cached
+/// display list is still valid. Compared exactly, so no hash collisions.
+struct CanvasSlotSnap {
+    seq: u64,
+    content_rev: u64,
+    item: Option<CanvasItemKind>,
+}
+
+/// P3: cached, sorted, view-translated display list of one canvas.
+struct CanvasListEntry {
+    tk: u64,
+    widget: u32,
+    gen: u32,
+    view: (u32, u32),
+    slots: Vec<CanvasSlotSnap>,
+    cmds: Vec<PaintCmd>,
+}
+
+/// Maximum number of canvases whose display lists are cached per thread.
+const CANVAS_LIST_CACHE_LIMIT: usize = 16;
+
+thread_local! {
+    static CANVAS_LISTS: RefCell<Vec<CanvasListEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn canvas_snapshot_matches(
+    snap: &[CanvasSlotSnap],
+    items: &[crate::widgets::CanvasItemSlot],
+) -> bool {
+    snap.len() == items.len()
+        && snap.iter().zip(items).all(|(s, slot)| {
+            s.seq == slot.seq && s.content_rev == slot.content_rev && s.item == slot.item
+        })
+}
+
 /// A canvas/chart/image draw command. Image pixels are a cached premultiplied buffer
 /// so a frame does not deep-clone or re-premultiply the source `Vec<u8>`.
+#[derive(Clone)]
 enum PaintCmd {
     Other(CanvasItemKind),
     Image {
@@ -515,10 +573,19 @@ impl TextEngine {
         };
         // Ask only for a face the family has; see `fonts::snap_to_family_face`.
         let db = self.fonts.db();
-        let (weight, italic) = *self
-            .snapped
-            .entry((family_name.map(str::to_owned), weight, italic))
-            .or_insert_with(|| crate::fonts::snap_to_family_face(db, family, weight, italic));
+        // L3: the snap cache is keyed by user-supplied family names, so bound it.
+        let snap_key = (family_name.map(str::to_owned), weight, italic);
+        let (weight, italic) = match self.snapped.get(&snap_key) {
+            Some(&hit) => hit,
+            None => {
+                let snapped = crate::fonts::snap_to_family_face(db, family, weight, italic);
+                if self.snapped.len() >= SNAP_CACHE_LIMIT {
+                    self.snapped.clear();
+                }
+                self.snapped.insert(snap_key, snapped);
+                snapped
+            }
+        };
         let mut attrs = Attrs::new().family(family).weight(Weight(weight));
         if italic {
             attrs = attrs.style(Style::Italic);
@@ -825,7 +892,52 @@ fn fill_circle(
     }
 }
 
+/// B6: draws a compound (button/label) image whose pixels are logical-pixel
+/// sized, so it is scaled by the DPI `scale`, clipped to the widget clip and
+/// faded by the widget opacity. `at` is the device-pixel top-left corner.
+#[allow(clippy::too_many_arguments)]
+fn draw_compound_image(
+    pixmap: &mut Pixmap,
+    img: PixmapRef<'_>,
+    at: (f32, f32),
+    scale: f32,
+    clip: Rect,
+    opacity: f32,
+    masks: &mut ClipMaskScratch,
+) {
+    let (x, y) = at;
+    let dw = img.width() as f32 * scale;
+    let dh = img.height() as f32 * scale;
+    if !(dw > 0.0 && dh > 0.0) {
+        return;
+    }
+    let bounds = Rect::new(x, y, dw, dh);
+    if clip.intersection(bounds).width <= 0.0 || clip.intersection(bounds).height <= 0.0 {
+        return;
+    }
+    let paint = PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        quality: if (scale - 1.0).abs() < 1e-3 {
+            FilterQuality::Nearest
+        } else {
+            FilterQuality::Bilinear
+        },
+        ..PixmapPaint::default()
+    };
+    let ts = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
+    let covered = clip.x <= bounds.x - 1.0
+        && clip.y <= bounds.y - 1.0
+        && clip.x + clip.width >= bounds.x + bounds.width + 1.0
+        && clip.y + clip.height >= bounds.y + bounds.height + 1.0;
+    if covered {
+        pixmap.draw_pixmap(0, 0, img, &paint, ts, None);
+    } else if let Some(m) = masks.clip(pixmap.width(), pixmap.height(), clip) {
+        pixmap.draw_pixmap(0, 0, img, &paint, ts, Some(m));
+    }
+}
+
 /// Renders a styled widget background: drop shadow, rounded rect, linear gradient, border.
+#[allow(clippy::too_many_arguments)]
 fn render_styled_box(
     pixmap: &mut Pixmap,
     rect: Rect,
@@ -834,6 +946,7 @@ fn render_styled_box(
     style: &ResolvedStyle,
     bg_override: Option<Color>,
     border_override: Option<Color>,
+    masks: &mut ClipMaskScratch,
 ) {
     let rect_scaled = rect.scaled(scale);
     let clip_scaled = clip.scaled(scale);
@@ -841,6 +954,43 @@ fn render_styled_box(
     if int_clip.width <= 0.0 || int_clip.height <= 0.0 {
         return;
     }
+
+    // B2: backgrounds, gradients, borders and shadows must not paint outside
+    // an ancestor clip (ScrollArea viewport, parent content box). `clip` is
+    // the widget rect intersected with the ancestor clip, so an edge where
+    // `clip` cuts into `rect` is an ancestor-clip edge; edges where they
+    // coincide are the widget's own edges, and shadows/borders may extend
+    // past those. Build the ancestor clip from the cut edges only.
+    const EPS: f32 = 0.01;
+    let big = 1.0e6;
+    let left_cut = clip_scaled.x > rect_scaled.x + EPS;
+    let top_cut = clip_scaled.y > rect_scaled.y + EPS;
+    let right_cut = clip_scaled.x + clip_scaled.width < rect_scaled.x + rect_scaled.width - EPS;
+    let bottom_cut = clip_scaled.y + clip_scaled.height < rect_scaled.y + rect_scaled.height - EPS;
+    let ancestor_clip = if left_cut || top_cut || right_cut || bottom_cut {
+        let x0 = if left_cut { clip_scaled.x } else { -big };
+        let y0 = if top_cut { clip_scaled.y } else { -big };
+        let x1 = if right_cut {
+            clip_scaled.x + clip_scaled.width
+        } else {
+            big
+        };
+        let y1 = if bottom_cut {
+            clip_scaled.y + clip_scaled.height
+        } else {
+            big
+        };
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    };
+    let mask: Option<&Mask> = match ancestor_clip {
+        Some(ac) => match masks.clip(pixmap.width(), pixmap.height(), ac) {
+            Some(m) => Some(m),
+            None => return,
+        },
+        None => None,
+    };
 
     let radius_scaled = style.radius * scale;
     let opacity = style.opacity.clamp(0.0, 1.0);
@@ -875,7 +1025,7 @@ fn render_styled_box(
                         &paint,
                         tiny_skia::FillRule::Winding,
                         Transform::identity(),
-                        None,
+                        mask,
                     );
                 }
             }
@@ -893,9 +1043,13 @@ fn render_styled_box(
             let angle_rad = grad.angle_deg.to_radians();
             let cx = rect_scaled.x + rect_scaled.width / 2.0;
             let cy = rect_scaled.y + rect_scaled.height / 2.0;
-            let half_diag = ((rect_scaled.width).hypot(rect_scaled.height)) / 2.0;
-            let dx = angle_rad.sin() * half_diag;
-            let dy = -angle_rad.cos() * half_diag;
+            // B8: CSS Images gradient-line length, |w*sin a| + |h*cos a|,
+            // so the first and last stops land on the box corners.
+            let half_len = (rect_scaled.width * angle_rad.sin().abs()
+                + rect_scaled.height * angle_rad.cos().abs())
+                / 2.0;
+            let dx = angle_rad.sin() * half_len;
+            let dy = -angle_rad.cos() * half_len;
             let start = Point::from_xy(cx - dx, cy - dy);
             let end = Point::from_xy(cx + dx, cy + dy);
             let stops: Vec<GradientStop> = grad
@@ -916,7 +1070,7 @@ fn render_styled_box(
                     &paint,
                     tiny_skia::FillRule::Winding,
                     Transform::identity(),
-                    None,
+                    mask,
                 );
             }
         } else {
@@ -929,7 +1083,7 @@ fn render_styled_box(
                     &paint,
                     tiny_skia::FillRule::Winding,
                     Transform::identity(),
-                    None,
+                    mask,
                 );
             }
         }
@@ -952,7 +1106,7 @@ fn render_styled_box(
                     width: border_w,
                     ..Stroke::default()
                 };
-                pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), mask);
             }
         }
     }
@@ -963,15 +1117,34 @@ impl Tk {
     ///
     /// Always performs a full render; the output is identical to the internal
     /// scene painter with no damage restriction.
+    ///
+    /// The snapshot is a full render of the current scene, so it also becomes
+    /// the retained frame returned by [`Tk::frame`] and clears the pending
+    /// redraw state. (Previously the redraw flags were cleared without
+    /// refreshing the retained frame, so the next [`Tk::render_frame`] could
+    /// report no damage and keep showing a stale frame.)
     pub fn render_to_pixmap(&mut self, width: u32, height: u32) -> Result<Pixmap, RtkError> {
         if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 16_777_216 {
-            self.dirty = false;
             return Err(RtkError::InvalidImageSize);
         }
         self.sim_resize(width, height);
         let mut pixmap = Pixmap::new(width, height).ok_or(RtkError::InvalidImageSize)?;
         self.paint_scene(&mut pixmap, None);
-        self.dirty = false;
+        // Only adopt the snapshot as the retained frame when it has the
+        // retained frame's size (or there is none yet); a differently sized
+        // snapshot leaves the retained frame and the pending redraws alone,
+        // so the next render_frame repaints at the window size.
+        let same_size = self
+            .frame
+            .as_ref()
+            .is_none_or(|f| f.width() == width && f.height() == height);
+        if same_size {
+            self.frame = Some(pixmap.clone());
+            self.dirty = false;
+            self.partial_dirty = false;
+            self.damage.clear();
+            self.coalesced = false;
+        }
         Ok(pixmap)
     }
 
@@ -1017,9 +1190,24 @@ impl Tk {
             let Some(node) = self.node(id) else { continue };
             let (kind, logical, logical_clip) = (node.kind, node.rect, node.clip);
             if let Some(only) = only {
-                if logical_clip.intersection(only).width <= 0.0
-                    || logical_clip.intersection(only).height <= 0.0
-                {
+                // B9: a drop shadow is painted outside the widget clip's box
+                // (offset by dx/dy and spread by up to blur/2), so a damage
+                // rect that only touches a neighbour's shadow must still
+                // repaint that neighbour instead of erasing its shadow.
+                let mut area = logical_clip;
+                if let Some(shadow) = self.resolved_style(id).and_then(|st| st.shadow) {
+                    if shadow.color.a > 0 {
+                        let reach =
+                            shadow.blur.max(1.0) / 2.0 + shadow.dx.abs().max(shadow.dy.abs()) + 1.0;
+                        let x0 = area.x.min(logical.x - reach);
+                        let y0 = area.y.min(logical.y - reach);
+                        let x1 = (area.x + area.width).max(logical.x + logical.width + reach);
+                        let y1 = (area.y + area.height).max(logical.y + logical.height + reach);
+                        area = Rect::new(x0, y0, x1 - x0, y1 - y0);
+                    }
+                }
+                let hit = area.intersection(only);
+                if hit.width <= 0.0 || hit.height <= 0.0 {
                     continue;
                 }
             }
@@ -1055,6 +1243,7 @@ impl Tk {
                     &resolved,
                     Some(draw_bg),
                     Some(draw_border),
+                    masks,
                 );
             }
 
@@ -2060,65 +2249,124 @@ impl Tk {
                                 None => Vec::new(),
                             }
                         } else {
+                            Vec::new()
+                        };
+                        // P3: reuse the cached canvas display list when neither the
+                        // items nor the view changed since the last paint.
+                        let cached_canvas = kind == Kind::Canvas;
+                        if cached_canvas {
                             let (vx, vy) = node.view;
-                            let mut idxs: Vec<usize> = (0..node.canvas_items.len())
-                                .filter(|&i| node.canvas_items[i].item.is_some())
-                                .collect();
-                            idxs.sort_by_key(|&i| node.canvas_items[i].seq);
-                            let mut cmds = Vec::with_capacity(idxs.len());
-                            for i in idxs {
-                                let Some(item) = node.canvas_items[i].item.as_ref() else {
-                                    continue;
-                                };
-                                match item {
-                                    CanvasItemKind::Image {
-                                        x,
-                                        y,
-                                        w: iw,
-                                        h: ih,
-                                        src_w,
-                                        src_h,
-                                        rgba,
-                                        smooth,
-                                    } => {
-                                        cmds.push(PaintCmd::Image {
-                                            x: *x - vx,
-                                            y: *y - vy,
-                                            iw: *iw,
-                                            ih: *ih,
-                                            src_w: *src_w,
-                                            src_h: *src_h,
-                                            premul: cached_premul(
-                                                rgba,
-                                                PremulKey::Slot {
-                                                    tk: self.tk_id,
-                                                    widget: id.index,
-                                                    gen: id.gen,
-                                                    index: i as u32,
-                                                    rev: node.canvas_items[i].content_rev,
-                                                    w: *src_w,
-                                                    h: *src_h,
-                                                },
-                                            ),
-                                            smooth: *smooth,
-                                        });
-                                    }
-                                    other => {
-                                        let mut item = other.clone();
-                                        if vx != 0.0 || vy != 0.0 {
-                                            item.translate(-vx, -vy);
+                            let view = (vx.to_bits(), vy.to_bits());
+                            let hit = CANVAS_LISTS.with(|c| {
+                                c.borrow().iter().any(|e| {
+                                    e.tk == self.tk_id
+                                        && e.widget == id.index
+                                        && e.gen == id.gen
+                                        && e.view == view
+                                        && canvas_snapshot_matches(&e.slots, &node.canvas_items)
+                                })
+                            });
+                            if !hit {
+                                let mut idxs: Vec<usize> = (0..node.canvas_items.len())
+                                    .filter(|&i| node.canvas_items[i].item.is_some())
+                                    .collect();
+                                idxs.sort_by_key(|&i| node.canvas_items[i].seq);
+                                let mut cmds = Vec::with_capacity(idxs.len());
+                                for i in idxs {
+                                    let Some(item) = node.canvas_items[i].item.as_ref() else {
+                                        continue;
+                                    };
+                                    match item {
+                                        CanvasItemKind::Image {
+                                            x,
+                                            y,
+                                            w: iw,
+                                            h: ih,
+                                            src_w,
+                                            src_h,
+                                            rgba,
+                                            smooth,
+                                        } => {
+                                            cmds.push(PaintCmd::Image {
+                                                x: *x - vx,
+                                                y: *y - vy,
+                                                iw: *iw,
+                                                ih: *ih,
+                                                src_w: *src_w,
+                                                src_h: *src_h,
+                                                premul: cached_premul(
+                                                    rgba,
+                                                    PremulKey::Slot {
+                                                        tk: self.tk_id,
+                                                        widget: id.index,
+                                                        gen: id.gen,
+                                                        index: i as u32,
+                                                        rev: node.canvas_items[i].content_rev,
+                                                        w: *src_w,
+                                                        h: *src_h,
+                                                    },
+                                                ),
+                                                smooth: *smooth,
+                                            });
                                         }
-                                        cmds.push(PaintCmd::Other(item));
+                                        other => {
+                                            let mut item = other.clone();
+                                            if vx != 0.0 || vy != 0.0 {
+                                                item.translate(-vx, -vy);
+                                            }
+                                            cmds.push(PaintCmd::Other(item));
+                                        }
                                     }
                                 }
+                                let slots = node
+                                    .canvas_items
+                                    .iter()
+                                    .map(|slot| CanvasSlotSnap {
+                                        seq: slot.seq,
+                                        content_rev: slot.content_rev,
+                                        item: slot.item.clone(),
+                                    })
+                                    .collect();
+                                CANVAS_LISTS.with(|c| {
+                                    let mut c = c.borrow_mut();
+                                    c.retain(|e| {
+                                        !(e.tk == self.tk_id
+                                            && e.widget == id.index
+                                            && e.gen == id.gen)
+                                    });
+                                    if c.len() >= CANVAS_LIST_CACHE_LIMIT {
+                                        c.remove(0);
+                                    }
+                                    c.push(CanvasListEntry {
+                                        tk: self.tk_id,
+                                        widget: id.index,
+                                        gen: id.gen,
+                                        view,
+                                        slots,
+                                        cmds,
+                                    });
+                                });
                             }
-                            cmds
+                        }
+                        let canvas_key = (self.tk_id, id.index, id.gen);
+                        // Move the cached list out while painting, then put it back.
+                        let canvas_cmds: Vec<PaintCmd> = if cached_canvas {
+                            CANVAS_LISTS.with(|lists| {
+                                let mut lists = lists.borrow_mut();
+                                lists
+                                    .iter_mut()
+                                    .find(|e| (e.tk, e.widget, e.gen) == canvas_key)
+                                    .map(|e| std::mem::take(&mut e.cmds))
+                                    .unwrap_or_default()
+                            })
+                        } else {
+                            draw_list
                         };
                         let _ = with_sub_pixmap(w, h, |sub| {
                             sub.fill(tiny_skia::Color::from_rgba8(
                                 sub_bg.r, sub_bg.g, sub_bg.b, sub_bg.a,
                             ));
-                            for item in draw_list {
+                            for item in canvas_cmds.iter().cloned() {
                                 match item {
                                     PaintCmd::Image {
                                         x,
@@ -2469,7 +2717,11 @@ impl Tk {
                                         blit_x,
                                         blit_y,
                                         sub.as_ref(),
-                                        &tiny_skia::PixmapPaint::default(),
+                                        &tiny_skia::PixmapPaint {
+                                            // B7: honour the widget opacity.
+                                            opacity: resolved.opacity.clamp(0.0, 1.0),
+                                            ..tiny_skia::PixmapPaint::default()
+                                        },
                                         Transform::identity(),
                                         None,
                                     );
@@ -2480,13 +2732,28 @@ impl Tk {
                                         blit_x,
                                         blit_y,
                                         sub.as_ref(),
-                                        &tiny_skia::PixmapPaint::default(),
+                                        &tiny_skia::PixmapPaint {
+                                            // B7: honour the widget opacity.
+                                            opacity: resolved.opacity.clamp(0.0, 1.0),
+                                            ..tiny_skia::PixmapPaint::default()
+                                        },
                                         Transform::identity(),
                                         Some(m),
                                     );
                                 }
                             }
                         });
+                        if cached_canvas {
+                            CANVAS_LISTS.with(|lists| {
+                                let mut lists = lists.borrow_mut();
+                                if let Some(e) = lists
+                                    .iter_mut()
+                                    .find(|e| (e.tk, e.widget, e.gen) == canvas_key)
+                                {
+                                    e.cmds = canvas_cmds;
+                                }
+                            });
+                        }
                     }
                 }
                 _ => {
@@ -2559,13 +2826,14 @@ impl Tk {
                                 let ix = start_x * scale;
                                 let iy =
                                     (text_rect.y + (text_rect.height - ih) / 2.0 + shift) * scale;
-                                pixmap.draw_pixmap(
-                                    ix.round() as i32,
-                                    iy.round() as i32,
+                                draw_compound_image(
+                                    pixmap,
                                     img_pixmap.as_ref(),
-                                    &tiny_skia::PixmapPaint::default(),
-                                    Transform::identity(),
-                                    None,
+                                    (ix.round(), iy.round()),
+                                    scale,
+                                    clip,
+                                    resolved.opacity,
+                                    masks,
                                 );
                             }
                             let tx = start_x + iw + gap;
@@ -2591,13 +2859,14 @@ impl Tk {
                                 let ix =
                                     (text_rect.x + (text_rect.width - iw) / 2.0 + shift) * scale;
                                 let iy = start_y * scale;
-                                pixmap.draw_pixmap(
-                                    ix.round() as i32,
-                                    iy.round() as i32,
+                                draw_compound_image(
+                                    pixmap,
                                     img_pixmap.as_ref(),
-                                    &tiny_skia::PixmapPaint::default(),
-                                    Transform::identity(),
-                                    None,
+                                    (ix.round(), iy.round()),
+                                    scale,
+                                    clip,
+                                    resolved.opacity,
+                                    masks,
                                 );
                             }
                             let tx = text_rect.x + (text_rect.width - measured.width) / 2.0 + shift;
@@ -2621,13 +2890,14 @@ impl Tk {
                                     (text_rect.x + (text_rect.width - iw) / 2.0 + shift) * scale;
                                 let iy =
                                     (text_rect.y + (text_rect.height - ih) / 2.0 + shift) * scale;
-                                pixmap.draw_pixmap(
-                                    ix.round() as i32,
-                                    iy.round() as i32,
+                                draw_compound_image(
+                                    pixmap,
                                     img_pixmap.as_ref(),
-                                    &tiny_skia::PixmapPaint::default(),
-                                    Transform::identity(),
-                                    None,
+                                    (ix.round(), iy.round()),
+                                    scale,
+                                    clip,
+                                    resolved.opacity,
+                                    masks,
                                 );
                             }
                         }
@@ -3174,5 +3444,86 @@ mod premul_and_mask_tests {
         assert!(!Arc::ptr_eq(&a0, &a1));
         assert_eq!(&a1[0..4], &px_new);
         assert!(Arc::ptr_eq(&b0, &b1));
+    }
+    fn slot(index: u32) -> PremulKey {
+        PremulKey::Slot {
+            tk: 900,
+            widget: 7,
+            gen: 1,
+            index,
+            rev: 1,
+            w: 2,
+            h: 2,
+        }
+    }
+
+    /// P2: the premul cache is LRU, so a recurring image survives while the
+    /// working set is slightly larger than the limit.
+    #[test]
+    fn p2_premul_cache_is_lru() {
+        PREMUL_CACHE.with(|c| c.borrow_mut().entries.clear());
+        let buf = vec![200u8; 2 * 2 * 4];
+        let first = cached_premul(&buf, slot(0));
+        for i in 1..PREMUL_CACHE_LIMIT as u32 {
+            cached_premul(&buf, slot(i));
+        }
+        // Touch the oldest entry, then insert one more.
+        let again = cached_premul(&buf, slot(0));
+        assert!(Arc::ptr_eq(&first, &again));
+        cached_premul(&buf, slot(PREMUL_CACHE_LIMIT as u32));
+        let still = cached_premul(&buf, slot(0));
+        assert!(
+            Arc::ptr_eq(&first, &still),
+            "recently used entry was evicted (FIFO instead of LRU)"
+        );
+        // The least recently used entry (index 1) is the one evicted.
+        let keys: Vec<u32> = PREMUL_CACHE.with(|c| {
+            c.borrow()
+                .entries
+                .iter()
+                .filter_map(|e| match e.key {
+                    PremulKey::Slot { tk: 900, index, .. } => Some(index),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert!(
+            !keys.contains(&1),
+            "LRU entry should have been evicted: {keys:?}"
+        );
+    }
+
+    /// P5: alternating between two scratch sizes reuses both buffers.
+    #[test]
+    fn p5_sub_pixmap_pool_reuses_alternating_sizes() {
+        SUB_PIXMAP.with(|s| s.borrow_mut().clear());
+        let ptr = |w, h| with_sub_pixmap(w, h, |p| p.data().as_ptr() as usize).unwrap();
+        let a1 = ptr(40, 30);
+        let b1 = ptr(70, 20);
+        let a2 = ptr(40, 30);
+        let b2 = ptr(70, 20);
+        assert_eq!(
+            a1, a2,
+            "40x30 scratch reallocated after a differently sized use"
+        );
+        assert_eq!(
+            b1, b2,
+            "70x20 scratch reallocated after a differently sized use"
+        );
+    }
+
+    /// L3: the font-face snap cache stays bounded with many family names.
+    #[test]
+    fn l3_snap_cache_is_bounded() {
+        let mut engine = TextEngine::new();
+        for i in 0..(SNAP_CACHE_LIMIT + 50) {
+            let family = format!("Wpa Family {i}");
+            let _ = engine.measure_styled("abc", 12.0, Some(&family), 400, false);
+        }
+        assert!(
+            engine.snapped.len() <= SNAP_CACHE_LIMIT,
+            "snap cache grew to {}",
+            engine.snapped.len()
+        );
     }
 }
