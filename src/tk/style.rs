@@ -83,18 +83,38 @@ impl Tk {
     // -----------------------------------------------------------------------
 
     /// ttk `style.configure(name, **opts)`: sets the base spec of a named style.
+    /// The user specification survives theme rebuilds and stylesheet reloads.
     pub fn style_configure(&mut self, style_name: impl Into<String>, spec: StyleSpec) {
         self.style_engine.configure(style_name, spec);
         self.dirty = true;
     }
 
     /// ttk `style.map(name, state=[...])`: sets the spec applied while `state` is active.
+    /// Combined states such as `HOVER | PRESSED` are supported.
     pub fn style_map(&mut self, style_name: impl Into<String>, state: State, spec: StyleSpec) {
         self.style_engine.map(style_name, state, spec);
         self.dirty = true;
     }
 
+    /// Removes user `style_configure` and `style_map` contributions for a style.
+    /// Builtins and current stylesheet rules remain in force.
+    pub fn style_reset(&mut self, style_name: &str) {
+        self.style_engine.reset_user_style(style_name);
+        self.dirty = true;
+    }
+
+    /// Removes exactly one user state-map contribution for a style.
+    pub fn style_unmap(&mut self, style_name: &str, state: State) {
+        self.style_engine.unmap_user_state(style_name, state);
+        self.dirty = true;
+    }
+
     /// Parses a CSS-like stylesheet into the style engine, returning the rule count.
+    ///
+    /// Each successful call **replaces** the previous string-loaded stylesheet;
+    /// selectors and properties omitted from the new sheet stop applying. The
+    /// watched-file stylesheet, user styles and user state maps are independent
+    /// and are retained. A parse error leaves the previous sheet untouched.
     pub fn load_stylesheet(&mut self, css: &str) -> Result<usize, StyleError> {
         let parser = StylesheetParser::new(css);
         let count = parser.parse(&mut self.style_engine)?;
@@ -103,6 +123,7 @@ impl Tk {
     }
 
     /// Reads and parses a stylesheet file; I/O errors are reported as `StyleError` at line 0.
+    /// Like [`Tk::load_stylesheet`], this replaces the string-loaded layer.
     pub fn load_stylesheet_file(&mut self, path: impl AsRef<Path>) -> Result<usize, StyleError> {
         let path = path.as_ref();
         let content = fs::read_to_string(path).map_err(|e| StyleError {
@@ -112,21 +133,44 @@ impl Tk {
         self.load_stylesheet(&content)
     }
 
+    /// Reads and atomically replaces only the watched-file stylesheet layer.
+    fn load_watched_stylesheet_file(&mut self, path: &Path) -> Result<usize, StyleError> {
+        let content = fs::read_to_string(path).map_err(|e| StyleError {
+            line: 0,
+            message: format!("cannot read file {}: {e}", path.display()),
+        })?;
+        let count = StylesheetParser::new(&content).parse_watched(&mut self.style_engine)?;
+        self.dirty = true;
+        Ok(count)
+    }
+
+    /// Removes every loaded stylesheet rule and stops watching the hot-reload
+    /// file. User `style_configure` and `style_map` contributions are retained.
+    pub fn clear_stylesheets(&mut self) {
+        self.watched_stylesheet = None;
+        self.style_engine.clear_stylesheets();
+        self.dirty = true;
+    }
+
     /// Loads a stylesheet and remembers its mtime so [`Tk::poll_stylesheet`] can hot-reload it.
-    /// Returns false if the file cannot be stat'ed.
+    /// Returns false if the file cannot be stat'ed or its initial load fails.
+    /// A failed initial load still establishes the watch with a sentinel mtime,
+    /// so the next poll retries even when the file's real mtime is unchanged.
     pub fn watch_stylesheet(&mut self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref().to_path_buf();
         if let Ok(meta) = fs::metadata(&path) {
             if let Ok(mtime) = meta.modified() {
-                let _ = self.load_stylesheet_file(&path);
-                self.watched_stylesheet = Some((path, mtime));
-                return true;
+                let loaded = self.load_watched_stylesheet_file(&path).is_ok();
+                let stored_mtime = if loaded { mtime } else { std::time::UNIX_EPOCH };
+                self.watched_stylesheet = Some((path, stored_mtime));
+                return loaded;
             }
         }
         false
     }
 
     /// Reloads the watched stylesheet if its mtime advanced. Returns true when reloaded.
+    /// Failed reloads keep the old rules and old mtime, so the next poll retries.
     pub fn poll_stylesheet(&mut self) -> bool {
         let (path, mtime) = {
             let Some((path, last_mtime)) = self.watched_stylesheet.as_ref() else { return false };
@@ -137,10 +181,13 @@ impl Tk {
             }
             (path.clone(), mtime)
         };
+        if self.load_watched_stylesheet_file(&path).is_err() {
+            return false;
+        }
         if let Some((_, stored)) = self.watched_stylesheet.as_mut() {
             *stored = mtime;
         }
-        self.load_stylesheet_file(&path).is_ok()
+        true
     }
 
     /// Loads a PNG, either from a file path (UTF-8 string that names a readable file)
@@ -245,6 +292,74 @@ impl Tk {
         self.resolved_style_in(id, self.widget_state(id))
     }
 
+    /// Returns the text inherited by `id`'s children, including `id`'s own
+    /// named style and override. Memo entries are per node, so a valid direct
+    /// parent hit avoids walking or cloning the rest of the ancestor chain.
+    fn inherited_text(&self, id: WidgetId) -> crate::style::InheritedText {
+        let Some(node) = self.node(id) else { return crate::style::InheritedText::default() };
+        if let Some(cached) = self.style_engine.cached_inheritance(
+            id.index,
+            id.gen,
+            node.parent.map(|p| (p.index, p.gen)),
+            node.named_style.as_deref(),
+            node.style_override.as_ref(),
+        ) {
+            return cached;
+        }
+
+        // On a miss, walk only to the nearest valid ancestor, then fill values
+        // top-down. Filling rather than overwriting preserves the original
+        // nearest-ancestor-wins walk; on one node, its override beats its style.
+        let mut pending = Vec::new();
+        let mut cursor = Some(id);
+        let mut value = crate::style::InheritedText::default();
+        while let Some(current) = cursor {
+            let Some(node) = self.node(current) else { break };
+            if let Some(cached) = self.style_engine.cached_inheritance(
+                current.index,
+                current.gen,
+                node.parent.map(|p| (p.index, p.gen)),
+                node.named_style.as_deref(),
+                node.style_override.as_ref(),
+            ) {
+                value = cached;
+                break;
+            }
+            pending.push(current);
+            cursor = node.parent;
+        }
+        for current in pending.into_iter().rev() {
+            let Some(node) = self.node(current) else { continue };
+            let mut inherited = value;
+            if let Some(named) = &node.named_style {
+                if let Some(spec) = self.style_engine.lookup(named) {
+                    if inherited.fg.is_none() { inherited.fg = spec.fg; }
+                    if inherited.font_family.is_none() { inherited.font_family = spec.font_family.clone(); }
+                    if inherited.font_size.is_none() { inherited.font_size = spec.font_size; }
+                    if inherited.font_weight.is_none() { inherited.font_weight = spec.font_weight; }
+                    if inherited.italic.is_none() { inherited.italic = spec.italic; }
+                }
+            }
+            if let Some(ovr) = &node.style_override {
+                if inherited.fg.is_none() { inherited.fg = ovr.fg; }
+                if inherited.font_family.is_none() { inherited.font_family = ovr.font_family.clone(); }
+                if inherited.font_size.is_none() { inherited.font_size = ovr.font_size; }
+                if inherited.font_weight.is_none() { inherited.font_weight = ovr.font_weight; }
+                if inherited.italic.is_none() { inherited.italic = ovr.italic; }
+            }
+            self.style_engine.cache_inheritance(
+                current.index,
+                current.gen,
+                node.parent.map(|p| (p.index, p.gen)),
+                node.named_style.as_deref(),
+                node.style_override.as_ref(),
+                inherited.clone(),
+            );
+            value = inherited;
+        }
+        value
+    }
+
     /// Resolves the cascade as if the widget were in `state`.
     pub(crate) fn resolved_style_in(&self, id: WidgetId, state: State) -> Option<ResolvedStyle> {
         let node = self.node(id)?;
@@ -260,42 +375,15 @@ impl Tk {
         // 2. Inherited text props from ancestor Frames (after class defaults,
         // so a plain Label takes the frame's fg/font; before named styles,
         // so Heading/Accent are not clobbered).
-        let mut ancestor = node.parent;
-        let mut inherited_fg = None;
-        let mut inherited_font_family = None;
-        let mut inherited_font_size = None;
-        let mut inherited_font_weight = None;
-        let mut inherited_italic = None;
-
-        while let Some(pid) = ancestor {
-            if let Some(pnode) = self.node(pid) {
-                // style_override before named_style so a closer override wins.
-                if let Some(ovr) = &pnode.style_override {
-                    if inherited_fg.is_none() { inherited_fg = ovr.fg; }
-                    if inherited_font_family.is_none() { inherited_font_family = ovr.font_family.clone(); }
-                    if inherited_font_size.is_none() { inherited_font_size = ovr.font_size; }
-                    if inherited_font_weight.is_none() { inherited_font_weight = ovr.font_weight; }
-                    if inherited_italic.is_none() { inherited_italic = ovr.italic; }
-                }
-                if let Some(named) = &pnode.named_style {
-                    if let Some(spec) = self.style_engine.lookup(named) {
-                        if inherited_fg.is_none() { inherited_fg = spec.fg; }
-                        if inherited_font_family.is_none() { inherited_font_family = spec.font_family.clone(); }
-                        if inherited_font_size.is_none() { inherited_font_size = spec.font_size; }
-                        if inherited_font_weight.is_none() { inherited_font_weight = spec.font_weight; }
-                        if inherited_italic.is_none() { inherited_italic = spec.italic; }
-                    }
-                }
-                ancestor = pnode.parent;
-            } else {
-                break;
-            }
-        }
-        if let Some(c) = inherited_fg { res.fg = c; }
-        if let Some(ff) = inherited_font_family { res.font_family = ff; }
-        if let Some(fs) = inherited_font_size { res.font_size = fs; }
-        if let Some(fw) = inherited_font_weight { res.font_weight = fw; }
-        if let Some(it) = inherited_italic { res.italic = it; }
+        let inherited = node
+            .parent
+            .map(|parent| self.inherited_text(parent))
+            .unwrap_or_default();
+        if let Some(c) = inherited.fg { res.fg = c; }
+        if let Some(ff) = inherited.font_family { res.font_family = ff; }
+        if let Some(fs) = inherited.font_size { res.font_size = fs; }
+        if let Some(fw) = inherited.font_weight { res.font_weight = fw; }
+        if let Some(it) = inherited.italic { res.italic = it; }
 
         // 3. Named style if specified on node
         if let Some(named) = &node.named_style {
@@ -317,20 +405,33 @@ impl Tk {
 
         // 5. State maps for the requested states
         let style_key = node.named_style.as_deref().unwrap_or(class_name);
+        let merge_state = |res: &mut ResolvedStyle, state: State| {
+            // Class state properties remain visible beneath a sparse named map.
+            if style_key != class_name {
+                if let Some(spec) = self.style_engine.lookup_state(class_name, state) {
+                    spec.merge_into(res);
+                }
+            }
+            if let Some(spec) = self.style_engine.lookup_state(style_key, state) {
+                spec.merge_into(res);
+            }
+        };
         for check_state in [
             State::HOVER, State::FOCUSED, State::PRESSED,
             State::CHECKED, State::SELECTED, State::DISABLED,
         ] {
             if state.contains(check_state) {
-                // Check specific named style then fallback to class
-                if let Some(spec) = self.style_engine.lookup_state(style_key, check_state) {
-                    spec.merge_into(&mut res);
-                } else if style_key != class_name {
-                    if let Some(spec) = self.style_engine.lookup_state(class_name, check_state) {
-                        spec.merge_into(&mut res);
-                    }
-                }
+                merge_state(&mut res, check_state);
             }
+        }
+        // Combined maps are more specific than every active single-bit map.
+        let mut combined: Vec<State> = (0u8..=0b0011_1111)
+            .map(State::from_bits_truncate)
+            .filter(|candidate| candidate.bits().count_ones() > 1 && state.contains(*candidate))
+            .collect();
+        combined.sort_by_key(|candidate| (candidate.bits().count_ones(), candidate.bits()));
+        for candidate in combined {
+            merge_state(&mut res, candidate);
         }
 
         // 6. Legacy Opt::Bg/Fg/FontSize wins if explicitly set
@@ -442,6 +543,8 @@ impl Tk {
 
 
     /// Starts a style transition when a widget's state changes, animating from the currently displayed colors.
+    /// No transition is created when all displayed animated colours already
+    /// equal the new target; any stale in-flight transition is dropped instead.
     pub(crate) fn check_state_transition(&mut self, id: WidgetId, old_state: State) {
         let new_state = self.widget_state(id);
         if old_state == new_state {
@@ -456,6 +559,10 @@ impl Tk {
                 let from_bg = node.transition.as_ref().map(|t| t.current_bg()).unwrap_or(previous.bg);
                 let from_fg = node.transition.as_ref().map(|t| t.current_fg()).unwrap_or(previous.fg);
                 let from_border = node.transition.as_ref().map(|t| t.current_border()).unwrap_or(previous.border_color);
+                if from_bg == resolved.bg && from_fg == resolved.fg && from_border == resolved.border_color {
+                    node.transition = None;
+                    return;
+                }
                 node.transition = Some(TransitionState::new(
                     from_bg, resolved.bg,
                     from_fg, resolved.fg,

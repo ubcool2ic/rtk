@@ -593,3 +593,18 @@ Account `total_usage` at first job check: **631.875889859** (2:50:19 PM ET). Imm
 |---|---|---|---:|---:|---:|---|---|---|
 | 2026-11-26 6:15 PM ET | — | 1.1.0 release PR (hand-written) | — | — | 0.000000 | measured | — | no call: bump 1.0.2 → 1.1.0, CHANGELOG, import nit, golden check |
 | | | **this release-batch own total** | | | **0.000000** | measured | | |
+
+## GPT 6.3 audit fixes: WP-B Style/theme (Makeit, branch fix/wp-b-style-theme, 2026-12-19)
+
+Model: `moonshotai/kimi-k3.1-pro` only. Hard cap $3.00. Times are America/Chicago (CST).
+
+| Time (CST) | Model | Generation id | total_cost (USD) | kind | Purpose | Result |
+|---|---|---|---:|---|---|---|
+| 2026-12-19 10:55 PM | moonshotai/kimi-k3.1-pro | gen-1797742537-zlcvmfgEjfak6Q2yW0pk | 0.50711022 | measured | s1-impl: full WP-B implementation (default reasoning) | empty reply: finish_reason=length, all 60,000 completion tokens were reasoning |
+| 2026-12-19 11:06 PM | moonshotai/kimi-k3.1-pro | gen-1797743191-kBv2oJQqhBwewAZOEVaD | 0.24756000 | measured | s2-impl-low: same prompt, reasoning_effort=low | code returned; did not compile (match arm) and stripped comments |
+| 2026-12-19 11:10 PM | moonshotai/kimi-k3.1-pro | gen-1797743417-I2Exi1W9RejA4L3llS4u | 0.28345875 | measured | s3-fix: fix pass (compile error, inheritance order, P6 cache, B30, restore comments) | compiles, but runtime stack overflow: rebuild_theme_defaults calls self.configure, which now rebuilds |
+| 2026-12-19 11:13 PM | moonshotai/kimi-k3.1-pro | — (refused before request) | 0.00000000 | measured | s4-recursion: fix recursion + private_interfaces warnings | wrapper refused: account stop line exceeded (usage 881.474186 + estimate 0.249385 > stop 878.466573); not billed |
+
+- **Own generation-id sum: $1.03812897** of the $3.00 cap.
+- Account `total_usage` at start (10:54 PM CST): **875.466572976** (total_credits 960). Account stop line: **878.466572976**.
+- Account `total_usage` at end (11:13 PM CST): **881.474186046**. Delta since start: 6.007613070, of which $1.03812897 is this job; the rest is other bots' spend on the shared account, which crossed the stop line.

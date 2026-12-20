@@ -1,10 +1,11 @@
 //! Design tokens, styles, state cascades, transitions, and CSS stylesheet parser.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::layout::Rect;
-use crate::widgets::Color;
+use crate::widgets::{Color, Theme};
 
 /// Flags representing the interaction state of a widget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -543,6 +544,46 @@ impl fmt::Display for StyleError {
 
 impl std::error::Error for StyleError {}
 
+/// The inherited text properties cached for one widget.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct InheritedText {
+    pub(crate) fg: Option<Color>,
+    pub(crate) font_family: Option<Option<String>>,
+    pub(crate) font_size: Option<f32>,
+    pub(crate) font_weight: Option<u16>,
+    pub(crate) italic: Option<bool>,
+}
+
+/// Per-node memo entry. `inherited` includes the node's own contribution and
+/// is therefore exactly the value inherited by its children.
+#[derive(Clone, Debug)]
+struct InheritanceCacheEntry {
+    generation: u64,
+    parent: Option<(u32, u32)>,
+    named_style: Option<String>,
+    local_override: InheritedText,
+    inherited: InheritedText,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SheetContribution {
+    styles: BTreeMap<String, StyleSpec>,
+    state_maps: BTreeMap<String, BTreeMap<u8, StyleSpec>>,
+}
+
+impl SheetContribution {
+    fn configure(&mut self, name: String, spec: StyleSpec) {
+        merge_spec(self.styles.entry(name).or_default(), &spec);
+    }
+
+    fn map(&mut self, name: String, state: State, spec: StyleSpec) {
+        merge_spec(
+            self.state_maps.entry(name).or_default().entry(state.bits()).or_default(),
+            &spec,
+        );
+    }
+}
+
 /// Database of styles and token registry.
 pub struct StyleEngine {
     tokens: Tokens,
@@ -553,7 +594,13 @@ pub struct StyleEngine {
     state_maps: BTreeMap<String, BTreeMap<u8, StyleSpec>>,
     /// User/stylesheet state specs, re-applied after a built-in rebuild so
     /// theme changes do not drop `style_map` / stylesheet overrides.
+    user_styles: BTreeMap<String, StyleSpec>,
     user_state_maps: BTreeMap<String, BTreeMap<u8, StyleSpec>>,
+    string_sheet: SheetContribution,
+    watched_sheet: SheetContribution,
+    generation: u64,
+    inheritance_cache: RefCell<BTreeMap<(u32, u32), InheritanceCacheEntry>>,
+    semantic_cache: RefCell<Option<(u64, Theme, bool, crate::theme::SemanticTokens)>>,
 }
 
 impl Default for StyleEngine {
@@ -570,7 +617,13 @@ impl StyleEngine {
             tokens,
             styles: BTreeMap::new(),
             state_maps: BTreeMap::new(),
+            user_styles: BTreeMap::new(),
             user_state_maps: BTreeMap::new(),
+            string_sheet: SheetContribution::default(),
+            watched_sheet: SheetContribution::default(),
+            generation: 0,
+            inheritance_cache: RefCell::new(BTreeMap::new()),
+            semantic_cache: RefCell::new(None),
         };
         engine.rebuild_theme_defaults();
         engine
@@ -588,19 +641,145 @@ impl StyleEngine {
     }
 
     /// Merges `spec` into the base style registered under `name`.
+    /// User specifications survive token, theme and stylesheet rebuilds.
     pub fn configure(&mut self, name: impl Into<String>, spec: StyleSpec) {
-        let existing = self.styles.entry(name.into()).or_default();
-        merge_spec(existing, &spec);
+        merge_spec(self.user_styles.entry(name.into()).or_default(), &spec);
+        self.rebuild_theme_defaults();
     }
 
     /// Merges `spec` into the style for `name` in the given interaction `state`.
     pub fn map(&mut self, name: impl Into<String>, state: State, spec: StyleSpec) {
-        let name = name.into();
-        let bits = state.bits();
-        let user = self.user_state_maps.entry(name.clone()).or_default().entry(bits).or_default();
-        merge_spec(user, &spec);
-        let existing = self.state_maps.entry(name).or_default().entry(bits).or_default();
-        merge_spec(existing, &spec);
+        merge_spec(
+            self.user_state_maps.entry(name.into()).or_default().entry(state.bits()).or_default(),
+            &spec,
+        );
+        self.rebuild_theme_defaults();
+    }
+
+    /// Removes user base and state specifications for `name`, then recomposes
+    /// the effective style from builtins and the loaded stylesheets.
+    pub fn reset_user_style(&mut self, name: &str) {
+        self.user_styles.remove(name);
+        self.user_state_maps.remove(name);
+        self.rebuild_theme_defaults();
+    }
+
+    /// Removes one user state specification without affecting other states.
+    pub fn unmap_user_state(&mut self, name: &str, state: State) {
+        if let Some(states) = self.user_state_maps.get_mut(name) {
+            states.remove(&state.bits());
+            if states.is_empty() {
+                self.user_state_maps.remove(name);
+            }
+        }
+        self.rebuild_theme_defaults();
+    }
+
+    /// Replaces the string-loaded stylesheet. Repeated string loads therefore
+    /// replace, rather than accumulate with, the preceding string sheet.
+    pub fn replace_string_stylesheet(&mut self, sheet: SheetContribution) {
+        self.string_sheet = sheet;
+        self.rebuild_theme_defaults();
+    }
+
+    /// Replaces the watched file's contribution, dropping deleted rules.
+    pub fn replace_watched_stylesheet(&mut self, sheet: SheetContribution) {
+        self.watched_sheet = sheet;
+        self.rebuild_theme_defaults();
+    }
+
+    /// Drops both stylesheet layers while retaining user styles and state maps.
+    pub fn clear_stylesheets(&mut self) {
+        self.string_sheet = SheetContribution::default();
+        self.watched_sheet = SheetContribution::default();
+        self.rebuild_theme_defaults();
+    }
+
+    /// Returns a node's cached contribution-inclusive inherited text. A hit is
+    /// validated against the engine generation, local style fields and parent
+    /// identity, without inspecting any ancestors.
+    pub(crate) fn cached_inheritance(
+        &self,
+        index: u32,
+        gen: u32,
+        parent: Option<(u32, u32)>,
+        named_style: Option<&str>,
+        style_override: Option<&StyleSpec>,
+    ) -> Option<InheritedText> {
+        self.inheritance_cache.borrow().get(&(index, gen)).and_then(|entry| {
+            let override_matches = entry.local_override.fg == style_override.and_then(|s| s.fg)
+                && entry.local_override.font_family.as_ref()
+                    == style_override.and_then(|s| s.font_family.as_ref())
+                && entry.local_override.font_size == style_override.and_then(|s| s.font_size)
+                && entry.local_override.font_weight == style_override.and_then(|s| s.font_weight)
+                && entry.local_override.italic == style_override.and_then(|s| s.italic);
+            (entry.generation == self.generation
+                && entry.parent == parent
+                && entry.named_style.as_deref() == named_style
+                && override_matches)
+                .then(|| entry.inherited.clone())
+        })
+    }
+
+    /// Stores a node's contribution-inclusive inherited text and the local
+    /// fields needed to validate later hits. The bound prevents widget churn
+    /// from growing the memo table indefinitely.
+    pub(crate) fn cache_inheritance(
+        &self,
+        index: u32,
+        gen: u32,
+        parent: Option<(u32, u32)>,
+        named_style: Option<&str>,
+        style_override: Option<&StyleSpec>,
+        inherited: InheritedText,
+    ) {
+        let local_override = style_override.map_or_else(InheritedText::default, |spec| {
+            InheritedText {
+                fg: spec.fg,
+                font_family: spec.font_family.clone(),
+                font_size: spec.font_size,
+                font_weight: spec.font_weight,
+                italic: spec.italic,
+            }
+        });
+        let mut cache = self.inheritance_cache.borrow_mut();
+        const MAX_INHERITANCE_ENTRIES: usize = 4096;
+        if cache.len() >= MAX_INHERITANCE_ENTRIES && !cache.contains_key(&(index, gen)) {
+            cache.clear();
+        }
+        cache.insert(
+            (index, gen),
+            InheritanceCacheEntry {
+                generation: self.generation,
+                parent,
+                named_style: named_style.map(str::to_string),
+                local_override,
+                inherited,
+            },
+        );
+    }
+
+    /// Returns semantic tokens, reusing them until tokens/theme/mode change.
+    pub(crate) fn semantic_tokens(
+        &self,
+        theme: Theme,
+        colorblind_safe: bool,
+    ) -> crate::theme::SemanticTokens {
+        if let Some((generation, cached_theme, cached_mode, tokens)) =
+            self.semantic_cache.borrow().as_ref()
+        {
+            if *generation == self.generation
+                && *cached_theme == theme
+                && *cached_mode == colorblind_safe
+            {
+                return tokens.clone();
+            }
+        }
+        let tokens = crate::theme::SemanticTokens::from_tokens(&self.tokens, theme);
+        let tokens = if colorblind_safe { tokens.colorblind_safe() } else { tokens };
+        *self.semantic_cache.borrow_mut() =
+            Some((self.generation, theme, colorblind_safe, tokens.clone()));
+        tokens
     }
 
     /// Inserts or replaces a built-in state spec for `name`.
@@ -608,8 +787,42 @@ impl StyleEngine {
         self.state_maps.entry(name.to_string()).or_default().insert(bits, spec);
     }
 
+    /// Applies user and stylesheet layers over freshly rebuilt builtins.
+    fn replay_contributions(&mut self) {
+        for (name, spec) in self.user_styles.clone() {
+            merge_spec(self.styles.entry(name).or_default(), &spec);
+        }
+        for (name, states) in self.user_state_maps.clone() {
+            for (bits, spec) in states {
+                merge_spec(
+                    self.state_maps.entry(name.clone()).or_default().entry(bits).or_default(),
+                    &spec,
+                );
+            }
+        }
+        for sheet in [self.string_sheet.clone(), self.watched_sheet.clone()] {
+            for (name, spec) in sheet.styles {
+                merge_spec(self.styles.entry(name).or_default(), &spec);
+            }
+            for (name, states) in sheet.state_maps {
+                for (bits, spec) in states {
+                    merge_spec(
+                        self.state_maps.entry(name.clone()).or_default().entry(bits).or_default(),
+                        &spec,
+                    );
+                }
+            }
+        }
+    }
+
     /// Rebuilds all built-in widget styles from the current tokens.
     pub fn rebuild_theme_defaults(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.inheritance_cache.borrow_mut().clear();
+        *self.semantic_cache.borrow_mut() = None;
+        self.styles.clear();
+        self.state_maps.clear();
+
         let p = self.tokens.palette;
         let r = self.tokens.radius;
         let ff = self.tokens.font_family.clone();
@@ -1190,13 +1403,7 @@ impl StyleEngine {
         }
         // Re-apply every user/stylesheet state map after builtins were rewritten
         // (hover/pressed/focus/selected/disabled, not only :disabled).
-        let user_maps = self.user_state_maps.clone();
-        for (name, states) in user_maps {
-            for (bits, spec) in states {
-                let slot = self.state_maps.entry(name.clone()).or_default().entry(bits).or_default();
-                merge_spec(slot, &spec);
-            }
-        }
+        self.replay_contributions();
     }
 
     /// Returns the base style registered under `name`, if any.
@@ -1379,8 +1586,8 @@ impl<'a> StylesheetParser<'a> {
         }
     }
 
-    /// Parses the whole stylesheet into `engine`, returning the rule count.
-    pub fn parse(mut self, engine: &mut StyleEngine) -> Result<usize, StyleError> {
+    /// Parses all rules atomically into an independent stylesheet layer.
+    fn parse_rules(mut self) -> Result<(usize, SheetContribution), StyleError> {
         let mut count = 0;
         let mut rules: Vec<StylesheetRule> = Vec::new();
         loop {
@@ -1400,15 +1607,30 @@ impl<'a> StylesheetParser<'a> {
             count += 1;
         }
         // Apply only once the whole sheet parsed, so errors leave the engine untouched.
+        let mut sheet = SheetContribution::default();
         for (selector, spec) in rules {
             for (name, state) in selector {
                 if let Some(st) = state {
-                    engine.map(name, st, spec.clone());
+                    sheet.map(name, st, spec.clone());
                 } else {
-                    engine.configure(name, spec.clone());
+                    sheet.configure(name, spec.clone());
                 }
             }
         }
+        Ok((count, sheet))
+    }
+
+    /// Parses and atomically replaces the engine's string-loaded stylesheet.
+    pub fn parse(self, engine: &mut StyleEngine) -> Result<usize, StyleError> {
+        let (count, sheet) = self.parse_rules()?;
+        engine.replace_string_stylesheet(sheet);
+        Ok(count)
+    }
+
+    /// Parses and atomically replaces the watched file's stylesheet layer.
+    pub fn parse_watched(self, engine: &mut StyleEngine) -> Result<usize, StyleError> {
+        let (count, sheet) = self.parse_rules()?;
+        engine.replace_watched_stylesheet(sheet);
         Ok(count)
     }
 
@@ -1435,16 +1657,19 @@ impl<'a> StylesheetParser<'a> {
             if part.is_empty() {
                 continue;
             }
-            let (name, state) = if let Some((base, st_str)) = part.split_once(':') {
-                let st = parse_state(st_str).ok_or_else(|| StyleError {
+            let mut pieces = part.split(':');
+            let name = pieces.next().unwrap_or_default().trim().to_string();
+            let mut state = State::empty();
+            let mut has_state = false;
+            for pseudo in pieces {
+                let st = parse_state(pseudo).ok_or_else(|| StyleError {
                     line: self.line,
-                    message: format!("unknown pseudo-class ':{st_str}'"),
+                    message: format!("unknown pseudo-class ':{pseudo}'"),
                 })?;
-                (base.trim().to_string(), Some(st))
-            } else {
-                (part.to_string(), None)
-            };
-            selectors.push((name, state));
+                state |= st;
+                has_state = true;
+            }
+            selectors.push((name, has_state.then_some(state)));
         }
         if selectors.is_empty() {
             return Err(StyleError { line: self.line, message: "no valid selectors".into() });
@@ -1466,6 +1691,7 @@ impl<'a> StylesheetParser<'a> {
             }
             // Parse property: value;
             let decl_start = self.pos;
+            let decl_line = self.line;
             while self.pos < self.input.len() {
                 let ch = self.input[self.pos..].chars().next().unwrap_or('\0');
                 if ch == ';' || ch == '}' {
@@ -1484,9 +1710,9 @@ impl<'a> StylesheetParser<'a> {
                 continue;
             }
             let Some((prop, val)) = decl.split_once(':') else {
-                return Err(StyleError { line: self.line, message: format!("invalid declaration: '{decl}'") });
+                return Err(StyleError { line: decl_line, message: format!("invalid declaration: '{decl}'") });
             };
-            parse_declaration(prop.trim(), val.trim(), &mut spec, self.line)?;
+            parse_declaration(prop.trim(), val.trim(), &mut spec, decl_line)?;
         }
         Ok(spec)
     }
@@ -1527,7 +1753,7 @@ fn parse_declaration(prop: &str, val: &str, spec: &mut StyleSpec, line: usize) -
             // CSS-like: any order of width, colour and an ignored style keyword.
             let mut any = false;
             let mut none = false;
-            for part in val.split_whitespace() {
+            for part in split_css_whitespace(val) {
                 if let Some(width) = css_number(part) {
                     spec.border_width = Some(width);
                     any = true;
@@ -1629,29 +1855,86 @@ fn parse_declaration(prop: &str, val: &str, spec: &mut StyleSpec, line: usize) -
             };
             spec.transition_ms = Some(ms);
         }
-        _ => {}
+        _ => {
+            return Err(StyleError {
+                line,
+                message: format!("unknown property '{prop}' in '{prop}: {val}'"),
+            });
+        }
     }
     Ok(())
 }
 
-/// Parses one, two, or four whitespace-separated lengths into edge spacing.
+/// Parses one, two, three, or four whitespace-separated lengths into edges.
+/// Three values mean `top right/left bottom`, as in CSS.
 fn parse_edges(val: &str) -> Option<Edges> {
-    let parts: Vec<&str> = val.split_whitespace().collect();
-    let nums: Vec<f32> = parts
-        .iter()
+    let nums: Vec<f32> = val
+        .split_whitespace()
         .map(|p| p.trim_end_matches("px").parse::<f32>().ok().filter(|v| v.is_finite()))
         .collect::<Option<Vec<f32>>>()?;
     match nums.len() {
         1 => Some(Edges::all(nums[0])),
         2 => Some(Edges::symmetrical(nums[0], nums[1])),
+        3 => Some(Edges::new(nums[0], nums[1], nums[2], nums[1])),
         4 => Some(Edges::new(nums[0], nums[1], nums[2], nums[3])),
         _ => None,
     }
 }
 
+/// Splits on whitespace outside parentheses, preserving `rgb(1, 2, 3)`.
+fn split_css_whitespace(val: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (index, ch) in val.char_indices() {
+        match ch {
+            '(' => {
+                depth += 1;
+                start.get_or_insert(index);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                start.get_or_insert(index);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(begin) = start.take() {
+                    result.push(&val[begin..index]);
+                }
+            }
+            _ => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    if let Some(begin) = start {
+        result.push(&val[begin..]);
+    }
+    result
+}
+
+/// Splits on commas outside parentheses, for gradients containing rgb()/rgba().
+fn split_css_commas(val: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in val.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                result.push(val[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    result.push(val[start..].trim());
+    result
+}
+
 /// Parses a shadow from offset, blur, and optional color components.
 fn parse_shadow(val: &str) -> Option<Shadow> {
-    let parts: Vec<&str> = val.split_whitespace().collect();
+    let parts = split_css_whitespace(val);
     if parts.len() < 3 {
         return None;
     }
@@ -1677,7 +1960,7 @@ fn parse_linear_gradient(val: &str) -> Option<LinearGradient> {
         return None;
     }
     let inner = &val[start + 1..end];
-    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+    let parts = split_css_commas(inner);
     if parts.len() < 2 {
         return None;
     }
@@ -1692,7 +1975,7 @@ fn parse_linear_gradient(val: &str) -> Option<LinearGradient> {
     let mut stops = Vec::new();
     let num_stops = parts.len() - stops_start;
     for (i, p) in parts[stops_start..].iter().enumerate() {
-        let sub: Vec<&str> = p.split_whitespace().collect();
+        let sub = split_css_whitespace(p);
         if sub.is_empty() {
             continue;
         }
@@ -1713,9 +1996,39 @@ fn parse_linear_gradient(val: &str) -> Option<LinearGradient> {
     Some(LinearGradient { angle_deg, stops })
 }
 
-/// Parses a CSS colour: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, or a named colour.
+/// Parses an RGB channel in the inclusive range 0–255.
+fn rgb_channel(text: &str) -> Option<u8> {
+    let value = text.trim().parse::<f32>().ok()?;
+    (value.is_finite() && (0.0..=255.0).contains(&value)).then(|| value.round() as u8)
+}
+
+/// Parses a CSS colour: hex, a named colour, `rgb(r,g,b)`, or `rgba(r,g,b,a)`.
+/// RGB channels are 0–255. Alpha values containing a decimal point, or in
+/// `0..=1`, are treated as CSS floats; other alpha values are 0–255 integers.
 pub fn parse_color(val: &str) -> Option<Color> {
     let s = val.trim();
+    let lower = s.to_ascii_lowercase();
+    if (lower.starts_with("rgb(") || lower.starts_with("rgba(")) && s.ends_with(')') {
+        let start = s.find('(')?;
+        let args: Vec<&str> = s[start + 1..s.len() - 1].split(',').map(str::trim).collect();
+        let rgba = lower.starts_with("rgba(");
+        if args.len() != if rgba { 4 } else { 3 } {
+            return None;
+        }
+        let r = rgb_channel(args[0])?;
+        let g = rgb_channel(args[1])?;
+        let b = rgb_channel(args[2])?;
+        if !rgba {
+            return Some(Color::rgb(r, g, b));
+        }
+        let raw = args[3];
+        let alpha = raw.parse::<f32>().ok()?;
+        if !alpha.is_finite() || !(0.0..=255.0).contains(&alpha) {
+            return None;
+        }
+        let scaled = if raw.contains('.') || alpha <= 1.0 { alpha * 255.0 } else { alpha };
+        return Some(Color::rgba(r, g, b, scaled.round().clamp(0.0, 255.0) as u8));
+    }
     if let Some(hex) = s.strip_prefix('#') {
         if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -1750,7 +2063,7 @@ pub fn parse_color(val: &str) -> Option<Color> {
             _ => None,
         }
     } else {
-        match s.to_ascii_lowercase().as_str() {
+        match lower.as_str() {
             "white" => Some(Color::rgb(255, 255, 255)),
             "black" => Some(Color::rgb(0, 0, 0)),
             "red" => Some(Color::rgb(255, 0, 0)),
