@@ -8,15 +8,12 @@ use crate::theme::{ColorRole, SemanticTokens, SystemTheme};
 impl Tk {
     /// Returns the semantic tokens derived from the active tokens and theme.
     ///
+    /// Results are cached until tokens, theme, or colourblind-safe mode change.
     /// When colourblind-safe mode is enabled the result has been passed through
     /// [`SemanticTokens::colorblind_safe`].
     pub fn semantic_tokens(&self) -> SemanticTokens {
-        let tokens = SemanticTokens::from_tokens(self.tokens(), self.theme);
-        if self.colorblind_safe {
-            tokens.colorblind_safe()
-        } else {
-            tokens
-        }
+        self.style_engine
+            .semantic_tokens(self.theme, self.colorblind_safe)
     }
 
     /// Looks up the colour for a semantic [`ColorRole`] in the active theme.
