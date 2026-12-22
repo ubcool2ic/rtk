@@ -58,7 +58,7 @@ impl Tk {
         if self.menu_pointer_move(x, y) {
             return;
         }
-        if let Some(pid) = self.pressed {
+        if let Some(pid) = self.pressed.filter(|_| x.is_finite()) {
             if let Some(rx) = self
                 .node(pid)
                 .filter(|n| n.kind == Kind::Table)
@@ -89,6 +89,12 @@ impl Tk {
             // requested by `invalidate_widget` itself for overlay widgets.
         } else if moved && !self.tooltip_visible {
             self.hover_timer_ms = 0;
+        }
+
+        // The backend reports "pointer left the window" as -inf. That clears
+        // hover above, but is not a position any active drag can follow.
+        if !x.is_finite() || !y.is_finite() {
+            return;
         }
 
         if let Some(canvas_id) = self.drag_active {
@@ -316,7 +322,10 @@ impl Tk {
                         cn.combo_open = false;
                         cn.combo_highlight = None;
                     }
-                    self.open_combobox = None;
+                    // The selection callback may have opened another combobox.
+                    if self.open_combobox == Some(combo_id) {
+                        self.open_combobox = None;
+                    }
                     self.dirty = true;
                     return;
                 }
@@ -774,6 +783,27 @@ impl Tk {
         self.sim_key_with(key, crate::shortcut::Modifiers::NONE);
     }
 
+    /// Puts a taken modal handler back on the dialog that owned it, whether that
+    /// dialog is still on top or now sits below a nested one. Dropped if closed.
+    fn restore_modal_handler(
+        &mut self,
+        owner: Option<WidgetId>,
+        handler: ModalCancel,
+        accept: bool,
+    ) {
+        let (cancel_slot, accept_slot) = if self.modal == owner {
+            (&mut self.modal_cancel, &mut self.modal_accept)
+        } else if let Some(frame) = self.modal_stack.iter_mut().find(|f| f.modal == owner) {
+            (&mut frame.cancel, &mut frame.accept)
+        } else {
+            return;
+        };
+        let slot = if accept { accept_slot } else { cancel_slot };
+        if slot.is_none() {
+            *slot = Some(handler);
+        }
+    }
+
     /// Delivers a non-text key to the focused widget, ignoring bound shortcuts.
     ///
     /// This is the internal dispatch path used by [`Tk::sim_key_with`] once
@@ -794,10 +824,9 @@ impl Tk {
             }
             if self.modal.is_some() {
                 if let Some(mut cancel) = self.modal_cancel.take() {
+                    let owner = self.modal;
                     cancel(self);
-                    if self.modal.is_some() && self.modal_cancel.is_none() {
-                        self.modal_cancel = Some(cancel);
-                    }
+                    self.restore_modal_handler(owner, cancel, false);
                     return;
                 }
             }
@@ -818,12 +847,11 @@ impl Tk {
             });
             if !on_button && !listbox_activates {
                 if let Some(mut accept) = self.modal_accept.take() {
+                    let owner = self.modal;
                     accept(self);
                     // If the dialog rejected the input (still open, no new handler
                     // installed), restore the handler so a later Enter can accept.
-                    if self.modal.is_some() && self.modal_accept.is_none() {
-                        self.modal_accept = Some(accept);
-                    }
+                    self.restore_modal_handler(owner, accept, true);
                     return;
                 }
             }
@@ -1073,5 +1101,65 @@ impl Tk {
             }
         }
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_node(tk: &mut Tk, kind: Kind) -> WidgetId {
+        let id = WidgetId { index: tk.nodes.len() as _, gen: 0 };
+        let node = WidgetNode::new(kind, Some(tk.root()), String::new());
+        tk.nodes.push(WidgetSlot { gen: 0, node: Some(node) });
+        id
+    }
+
+    /// Verifies that the "pointer left" position does not move an active text drag.
+    #[test]
+    fn pointer_leaving_window_keeps_drag_selection() {
+        let mut tk = Tk::new();
+        let id = push_node(&mut tk, Kind::Entry);
+        if let Some(node) = tk.node_mut(id) {
+            node.text = "hello".into();
+            node.cursor = 3;
+        }
+        tk.pressed = Some(id);
+        tk.sim_mouse_move(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        assert!(tk.node(id).is_some_and(|n| n.cursor == 3 && n.selection_anchor.is_none()));
+    }
+
+    /// Verifies that a closed inner dialog's handler is not given to the outer one.
+    #[test]
+    fn closed_dialog_handler_does_not_leak_to_outer_dialog() {
+        let mut tk = Tk::new();
+        let outer = tk.root();
+        let inner = push_node(&mut tk, Kind::Frame);
+        tk.modal = Some(inner);
+        tk.modal_cancel = Some(Box::new(move |tk: &mut Tk| tk.modal = Some(outer)));
+        tk.sim_key_raw(Key::Escape);
+        assert!(tk.modal == Some(outer));
+        assert!(tk.modal_cancel.is_none());
+    }
+
+    /// Verifies that a handler opening a nested dialog stays with its own dialog.
+    #[test]
+    fn outer_dialog_keeps_accept_handler_after_opening_nested_dialog() {
+        let mut tk = Tk::new();
+        let outer = tk.root();
+        let inner = push_node(&mut tk, Kind::Frame);
+        tk.modal = Some(outer);
+        tk.modal_accept = Some(Box::new(move |tk: &mut Tk| {
+            let frame = ModalFrame {
+                modal: tk.modal.replace(inner),
+                cancel: tk.modal_cancel.take(),
+                accept: tk.modal_accept.take(),
+                entry_changed: tk.modal_entry_changed.take(),
+            };
+            tk.modal_stack.push(frame);
+        }));
+        tk.sim_key_raw(Key::Enter);
+        assert!(tk.modal_accept.is_none());
+        assert!(tk.modal_stack.first().is_some_and(|f| f.accept.is_some()));
     }
 }

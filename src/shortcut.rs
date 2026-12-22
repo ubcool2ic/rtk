@@ -152,11 +152,13 @@ impl Shortcut {
     /// Formats a menu label using platform-appropriate modifier notation.
     pub fn label(&self) -> String {
         let mut label = String::new();
+        // `ShiftTab` implies Shift even if the modifier flag was left unset.
+        let shift = self.mods.shift || self.key == Key::ShiftTab;
         if cfg!(target_os = "macos") {
             for (enabled, symbol) in [
                 (self.mods.ctrl, "⌃"),
                 (self.mods.alt, "⌥"),
-                (self.mods.shift, "⇧"),
+                (shift, "⇧"),
                 (self.mods.meta, "⌘"),
             ] {
                 if enabled {
@@ -166,7 +168,7 @@ impl Shortcut {
         } else {
             for (enabled, name) in [
                 (self.mods.ctrl, "Ctrl+"),
-                (self.mods.shift, "Shift+"),
+                (shift, "Shift+"),
                 (self.mods.alt, "Alt+"),
                 (self.mods.meta, "Meta+"),
             ] {
@@ -276,5 +278,18 @@ fn key_label(key: Key) -> String {
         Key::Escape => "Escape".into(),
         Key::Char(ch) => ch.to_ascii_uppercase().to_string(),
         Key::F(number) => format!("F{number}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hand-built Shift+Tab shortcut gets the same label as a parsed one.
+    #[test]
+    fn shift_tab_label_shows_shift() {
+        let manual = Shortcut { mods: Modifiers::NONE, key: Key::ShiftTab };
+        let parsed = Shortcut::parse("Shift+Tab").unwrap();
+        assert_eq!(manual.label(), parsed.label());
     }
 }

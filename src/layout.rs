@@ -90,6 +90,8 @@ impl Rect {
     pub fn inset_edges(self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
         if left == 0.0 && top == 0.0 && right == 0.0 && bottom == 0.0
             && self.width >= 0.0 && self.height >= 0.0
+            && self.x.is_finite() && self.y.is_finite()
+            && self.width.is_finite() && self.height.is_finite()
         {
             return self;
         }
@@ -266,7 +268,7 @@ pub fn place_rect(container: Rect, requested: Size, opts: PlaceOpts) -> Rect {
             0.0
         }
     } else {
-        requested.width
+        length(requested.width)
     };
 
     let h = if let Some(h) = opts.height {
@@ -278,7 +280,7 @@ pub fn place_rect(container: Rect, requested: Size, opts: PlaceOpts) -> Rect {
             0.0
         }
     } else {
-        requested.height
+        length(requested.height)
     };
 
     let (frac_x, frac_y) = opts.anchor.fractions();
@@ -605,9 +607,21 @@ fn weighted(mut tracks: Vec<f32>, available: f32, weights: &[(usize, u32)]) -> V
     tracks
 }
 
+/// Returns the start offset of every track, followed by the total size.
+fn track_offsets(tracks: &[f32]) -> Vec<f32> {
+    let mut offsets = Vec::with_capacity(tracks.len() + 1);
+    let mut total = 0.0_f32;
+    offsets.push(total);
+    for track in tracks {
+        total += track;
+        offsets.push(total);
+    }
+    offsets
+}
+
 /// Returns the offset and size of a track range, clamped to the available space.
-fn track_range(tracks: &[f32], start: usize, count: usize, available: f32) -> (f32, f32) {
-    let offset = tracks.get(..start).unwrap_or_default().iter().sum::<f32>().min(available);
+fn track_range(tracks: &[f32], offsets: &[f32], start: usize, count: usize, available: f32) -> (f32, f32) {
+    let offset = offsets.get(start).copied().unwrap_or(0.0).min(available);
     let size = tracks
         .get(start..start + count)
         .unwrap_or_default()
@@ -642,14 +656,16 @@ pub fn grid(
     let container = container.normalized();
     let columns = weighted(tracks(items, true), container.width, column_weights);
     let rows = weighted(tracks(items, false), container.height, row_weights);
+    let column_offsets = track_offsets(&columns);
+    let row_offsets = track_offsets(&rows);
     items
         .iter()
         .map(|item| {
             let opts = item.opts;
             let (column, columnspan) = span(opts.column, opts.columnspan);
             let (row, rowspan) = span(opts.row, opts.rowspan);
-            let (dx, width) = track_range(&columns, column, columnspan, container.width);
-            let (dy, height) = track_range(&rows, row, rowspan, container.height);
+            let (dx, width) = track_range(&columns, &column_offsets, column, columnspan, container.width);
+            let (dy, height) = track_range(&rows, &row_offsets, row, rowspan, container.height);
             let cell = Rect::new(container.x + dx, container.y + dy, width, height)
                 .within(container)
                 .inset(opts.padx, opts.pady);
@@ -692,6 +708,37 @@ mod tests {
         };
         let r_nw = place_rect(container, requested, opts_nw);
         assert_eq!(r_nw, Rect::new(10.0, 20.0, 20.0, 10.0));
+    }
+
+    /// Nonfinite requested sizes count as zero and do not disturb the position.
+    #[test]
+    fn place_normalizes_requested_size() {
+        let container = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let requested = Size { width: f32::INFINITY, height: f32::NAN };
+        let opts = PlaceOpts { x: 50.0, y: 50.0, ..Default::default() };
+        assert_eq!(place_rect(container, requested, opts), Rect::new(50.0, 50.0, 0.0, 0.0));
+    }
+
+    /// Zero insets normalize nonfinite rectangles like nonzero insets do.
+    #[test]
+    fn zero_inset_edges_normalizes_nonfinite() {
+        let rect = Rect { x: f32::NAN, y: 1.0, width: f32::INFINITY, height: 10.0 };
+        assert_eq!(rect.inset_edges(0.0, 0.0, 0.0, 0.0), Rect::new(0.0, 1.0, 0.0, 10.0));
+    }
+
+    /// Cached track offsets place every row at the sum of the rows before it.
+    #[test]
+    fn grid_rows_use_cumulative_offsets() {
+        let items: Vec<GridItem> = (0..100)
+            .map(|row| GridItem {
+                requested: Size::new(20.0, 10.0),
+                opts: GridOpts { row, ..GridOpts::default() },
+            })
+            .collect();
+        let result = grid(Rect::new(0.0, 0.0, 100.0, 1000.0), &items, &[], &[]);
+        for (row, rect) in result.iter().enumerate() {
+            assert_eq!(rect.y, row as f32 * 10.0);
+        }
     }
 }
 #[cfg(test)]

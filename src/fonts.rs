@@ -117,24 +117,21 @@ pub(crate) fn install(db: &mut Database, bundled: &[&'static [u8]]) -> DefaultFo
 /// CSS). Italic falls back to upright when the family has no italic face. If the family has
 /// no faces at all, the request is returned unchanged and normal glyph fallback applies.
 pub(crate) fn snap_to_family_face(db: &Database, family: Family<'_>, weight: u16, italic: bool) -> (u16, bool) {
-    let name = db.family_name(&family).to_string();
-    let weights = |style: Style| -> Vec<u16> {
+    let name = db.family_name(&family);
+    let lighter_first = weight <= 500;
+    let nearest = |style: Style| -> Option<u16> {
         db.faces()
             .filter(|f| f.style == style && f.stretch == Stretch::Normal && f.families.iter().any(|(n, _)| *n == name))
             .map(|f| f.weight.0)
-            .collect()
+            .min_by_key(|&w| (w.abs_diff(weight), if lighter_first { w > weight } else { w < weight }))
     };
-    let (mut available, mut italic_out) = (Vec::new(), italic);
     if italic {
-        available = weights(Style::Italic);
+        if let Some(w) = nearest(Style::Italic) {
+            return (w, true);
+        }
     }
-    if available.is_empty() {
-        available = weights(Style::Normal);
-        italic_out = false;
-    }
-    let lighter_first = weight <= 500;
-    match available.into_iter().min_by_key(|&w| (w.abs_diff(weight), if lighter_first { w > weight } else { w < weight })) {
-        Some(w) => (w, italic_out),
+    match nearest(Style::Normal) {
+        Some(w) => (w, false),
         None => (weight, italic),
     }
 }

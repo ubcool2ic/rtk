@@ -116,6 +116,8 @@ struct App {
     last_draw: Instant,
     /// Last value pushed to `Window::set_ime_allowed`, to avoid redundant calls.
     ime_allowed: bool,
+    /// Set when a frame failed to present, so the next window event retries it.
+    retry_draw: bool,
     /// AccessKit adapter bridging the toolkit to platform accessibility APIs.
     #[cfg(feature = "accesskit")]
     a11y_adapter: Option<accesskit_winit::Adapter>,
@@ -149,6 +151,7 @@ impl Tk {
             first_frame_done: false,
             last_draw: now,
             ime_allowed: false,
+            retry_draw: false,
             #[cfg(feature = "accesskit")]
             a11y_adapter: None,
             #[cfg(feature = "accesskit")]
@@ -309,11 +312,25 @@ impl App {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
             }
         }
+
+        // Idle tasks queued by the timers above (or left over from a capped
+        // drain) have no event to wake the loop, so wake again shortly.
+        if !self.tk.idle_queue.is_empty() {
+            let retry = now + FRAME_INTERVAL;
+            let wake = match event_loop.control_flow() {
+                ControlFlow::WaitUntil(t) => t.min(retry),
+                _ => retry,
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        }
     }
 
     /// Draws the current frame to the window surface, skipping work when occluded or zero-sized.
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         let Some(window) = self.window.clone() else { return Ok(()) };
+        // Count every attempt, even ones that bail out below, so a minimized
+        // window or failing surface cannot bypass the frame cap and spin.
+        self.last_draw = Instant::now();
         {
             let title: &str = &self.tk.window_title;
             LAST_TITLE.with(|last| {
@@ -345,7 +362,6 @@ impl App {
                 self.surface = Some(Surface::new(context, window.clone())?);
             }
         }
-        self.last_draw = Instant::now();
         let t_render = Instant::now();
         let damage = self.tk.render_frame(size.width, size.height)?;
         let render_time = t_render.elapsed();
@@ -488,6 +504,10 @@ impl ApplicationHandler<RtkUserEvent> for App {
     ) {
         if self.window.as_ref().map(|window| window.id()) != Some(window_id) {
             return;
+        }
+        // The last frame never reached the screen: repaint it in full.
+        if std::mem::take(&mut self.retry_draw) {
+            self.tk.dirty = true;
         }
         #[cfg(feature = "accesskit")]
         if let (Some(adapter), Some(window)) = (&mut self.a11y_adapter, &self.window) {
@@ -675,6 +695,7 @@ impl ApplicationHandler<RtkUserEvent> for App {
                     eprintln!("rtk: render/surface error (will retry on the next event): {error}");
                     self.surface = None;
                     self.tk.dirty = false;
+                    self.retry_draw = true;
                 }
             }
             _ => {}
@@ -735,12 +756,12 @@ impl App {
     #[cfg(feature = "accesskit")]
     fn pump_a11y(&mut self) {
         let Some(adapter) = self.a11y_adapter.as_mut() else { return };
-        let (actions, initial_requested) = {
+        let (actions, initial_requested, active) = {
             let mut shared = self.a11y_shared.lock().unwrap_or_else(|e| e.into_inner());
             let actions: Vec<accesskit::ActionRequest> = shared.actions.drain(..).collect();
             let initial = shared.initial_requested;
             shared.initial_requested = false;
-            (actions, initial)
+            (actions, initial, shared.active)
         };
         let mut redraw = false;
         for request in &actions {
@@ -757,7 +778,9 @@ impl App {
                 window.request_redraw();
             }
         }
-        let changed = initial_requested || self.tk.a11y_tree_changed();
+        // Diffing the tree is costly; skip it while no assistive tech listens.
+        // Activation always sets `initial_requested`, which sends a full tree.
+        let changed = initial_requested || (active && self.tk.a11y_tree_changed());
         if !changed {
             return;
         }
@@ -821,6 +844,8 @@ impl App {
         let size = window.inner_size();
         if (!rw || !rh) && (size.width == 0 || size.height == 0) {
             // Minimized: the reported size is meaningless, so don't pin to it.
+            // Stay dirty so the limits are applied once the window is restored.
+            self.tk.window_props_dirty = true;
             return;
         }
         let cur = (
