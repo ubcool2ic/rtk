@@ -174,7 +174,10 @@ pub fn sample(cm: Colormap, t: f32) -> Color {
 /// finite values map safely to `t = 0.5`.
 pub fn heatmap_to_rgba(values: &[f32], min: f32, max: f32, cm: Colormap) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(values.len() * 4);
-    let span = max - min;
+    // Halve everything when a finite range is too wide for `max - min` to fit in f32.
+    let scale: f32 = if min.is_finite() && max.is_finite() && !(max - min).is_finite() { 0.5 } else { 1.0 };
+    let low = min * scale;
+    let span = max * scale - low;
     for &v in values {
         if v.is_nan() {
             rgba.extend_from_slice(&[0, 0, 0, 0]);
@@ -182,7 +185,7 @@ pub fn heatmap_to_rgba(values: &[f32], min: f32, max: f32, cm: Colormap) -> Vec<
             let t = if span <= 0.0 || !span.is_finite() {
                 0.5
             } else {
-                ((v - min) / span).clamp(0.0, 1.0)
+                ((v * scale - low) / span).clamp(0.0, 1.0)
             };
             let c = sample(cm, t);
             rgba.extend_from_slice(&[c.r, c.g, c.b, c.a]);
@@ -196,6 +199,9 @@ pub fn heatmap_to_rgba(values: &[f32], min: f32, max: f32, cm: Colormap) -> Vec<
 /// When `horizontal` is true, colors ramp from left (`0.0`) to right (`1.0`).
 /// When vertical, colors ramp from bottom (`0.0`) to top (`1.0`).
 pub fn legend_rgba(cm: Colormap, width: u32, height: u32, horizontal: bool) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
     if horizontal {
         // Every row is identical: sample one row and repeat it.
@@ -220,4 +226,24 @@ pub fn legend_rgba(cm: Colormap, width: u32, height: u32, horizontal: bool) -> V
         }
     }
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A range wider than `f32::MAX` still maps to the whole palette.
+    #[test]
+    fn heatmap_handles_full_f32_range() {
+        let values = [f32::MIN, 0.0, f32::MAX];
+        let rgba = heatmap_to_rgba(&values, f32::MIN, f32::MAX, Colormap::Grayscale);
+        assert_eq!((rgba[0], rgba[4], rgba[8]), (0, 128, 255));
+    }
+
+    /// Empty legends return at once, however large the other dimension is.
+    #[test]
+    fn empty_legend_skips_row_allocation() {
+        assert!(legend_rgba(Colormap::Viridis, u32::MAX, 0, true).is_empty());
+        assert!(legend_rgba(Colormap::Viridis, 0, u32::MAX, false).is_empty());
+    }
 }

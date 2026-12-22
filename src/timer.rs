@@ -112,7 +112,12 @@ impl crate::Tk {
                 .list
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.due_ms <= now_ms && t.callback.is_some())
+                .filter(|(_, t)| {
+                    // A saturated repeating deadline cannot advance, so it means "never".
+                    t.due_ms <= now_ms
+                        && t.callback.is_some()
+                        && (t.period_ms.is_none() || t.due_ms < u64::MAX)
+                })
                 .min_by_key(|(_, t)| (t.due_ms, t.id))
                 .map(|(idx, t)| (idx, t.id, t.due_ms, t.period_ms));
 
@@ -292,6 +297,16 @@ mod tests {
 
         assert_eq!(tk.sim_advance_timers(10), 1);
         assert_eq!(count.get(), 2);
+    }
+
+    /// Checks that a repeating timer does not spin when the clock saturates.
+    #[test]
+    fn test_repeating_timer_at_clock_limit() {
+        let mut tk = crate::Tk::new();
+        tk.every(10, |_| {});
+
+        assert_eq!(tk.sim_advance_timers(u64::MAX), 1);
+        assert_eq!(tk.pending_timers(), 1);
     }
 
     /// Confirms timers fire in order of their due times.
