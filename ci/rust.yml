@@ -31,6 +31,8 @@ jobs:
         run: cargo build --all-targets
       - name: Test without a display server
         run: cargo test --all-targets
+      - name: Test library with all features (native platform layer)
+        run: cargo test --lib --all-features
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Docs

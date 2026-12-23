@@ -15,6 +15,7 @@ pub mod fonts;
 pub mod icons;
 pub mod image;
 pub mod layout;
+pub mod platform;
 mod render;
 pub mod shortcut;
 pub mod style;
